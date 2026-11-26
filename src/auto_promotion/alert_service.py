@@ -12,11 +12,21 @@ from .alert_sources import AlertSources, read_database
 from .alert_store import AlertStore
 from .alert_summary import SUMMARY_FORMAT, ThreeHourSummaryRules, summary_notice
 from .alert_templates import when
+from .alert_x_verification import XVerificationAlerts
 from .config import database_path, load_environment
 
 
 class AlertService:
-    def __init__(self, db_path, state_path=None, *, settings=None, relay=None, clock=time.time):
+    def __init__(
+        self,
+        db_path,
+        state_path=None,
+        *,
+        settings=None,
+        relay=None,
+        clock=time.time,
+        x_verification=False,
+    ):
         self.clock = clock
         self.settings = settings or AlertSettings.environment()
         path = Path(state_path) if state_path else Path(db_path).parent / "alerts.db"
@@ -28,6 +38,12 @@ class AlertService:
         )
         self.rules = ThreeHourSummaryRules(self.store)
         self.relay = relay or AlertRelay(self.settings)
+        self.x_verification = None
+        if x_verification:
+            verification_path = self.store.path.with_name(
+                f"{self.store.path.stem}-x-verification.db"
+            )
+            self.x_verification = XVerificationAlerts(db_path, verification_path, clock=clock)
 
     def register_plan_queue(self, path):
         root = self.sources.path.parent
@@ -46,6 +62,20 @@ class AlertService:
         return {"registered": True, "source": source["id"], "platform": "tiktok"}
 
     def collect(self):
+        summary_ok = self.collect_summary()
+        if not self.x_verification:
+            return summary_ok
+        try:
+            self.x_verification.collect()
+        except Exception:
+            with self.x_verification.store.connect(write=True) as db:
+                self.x_verification.store.set_meta(
+                    db, "last_collection_error", "source_collection_failed"
+                )
+            return False
+        return summary_ok
+
+    def collect_summary(self):
         try:
             sample = self.sources.collect()
             self.rules.observe(sample)
@@ -56,44 +86,53 @@ class AlertService:
             return False
 
     def heartbeat(self):
+        runtime = {
+            "heartbeat_at": self.clock(),
+            "pid": os.getpid(),
+            "poll_seconds": self.settings.poll_seconds,
+            "enabled": self.settings.enabled,
+            "key_configured": bool(self.settings.key),
+        }
         with self.store.connect(write=True) as db:
-            self.store.set_meta(
-                db,
-                "runtime",
-                {
-                    "heartbeat_at": self.clock(),
-                    "pid": os.getpid(),
-                    "poll_seconds": self.settings.poll_seconds,
-                    "enabled": self.settings.enabled,
-                    "key_configured": bool(self.settings.key),
-                    "summary_format": SUMMARY_FORMAT,
-                },
-            )
+            self.store.set_meta(db, "runtime", {**runtime, "summary_format": SUMMARY_FORMAT})
+        if self.x_verification:
+            store = self.x_verification.store
+            with store.connect(write=True) as db:
+                store.set_meta(db, "runtime", runtime)
 
     def drain(self, limit=5, notice_id=None):
         if not self.settings.enabled or not self.settings.key:
             return 0
+        count = self.drain_store(self.store, limit, notice_id)
+        if self.x_verification and notice_id is None:
+            count += self.drain_store(self.x_verification.store, limit)
+        return count
+
+    def drain_store(self, store, limit, notice_id=None):
         count = 0
         for _ in range(limit):
-            row = self.store.claim(notice_id)
+            row = store.claim(notice_id)
             if not row:
                 break
             try:
                 result = self.relay.send(row["text"])
             except Exception:
                 result = {"state": "unknown", "reason": "relay_outcome_unknown"}
-            self.store.settle(row, result)
+            store.settle(row, result)
             count += 1
         return count
 
     def status(self):
         status = self.store.status()
         runtime = status.get("runtime", {}) if status["service_state"] == "running" else {}
-        return {
+        result = {
             "enabled": runtime.get("enabled", self.settings.enabled),
             "key_configured": runtime.get("key_configured", bool(self.settings.key)),
             **status,
         }
+        if self.x_verification:
+            result["x_verification"] = self.x_verification.store.status()
+        return result
 
 
 def main():
@@ -106,6 +145,11 @@ def main():
     parser.add_argument("--env-file", help="Private file; only ALERT_RELAY_KEY is read")
     parser.add_argument("--enable", action="store_true", help="Enable Hala notifications only")
     parser.add_argument(
+        "--enable-x-verification",
+        action="store_true",
+        help="Monitor X publishing verification blocks",
+    )
+    parser.add_argument(
         "--plan-file", type=Path, help="Register a private reviewed reply-plan.json for counts only"
     )
     parser.add_argument(
@@ -115,7 +159,13 @@ def main():
     args = parser.parse_args()
     try:
         settings = AlertSettings.environment(args.env_file, enable=args.enable)
-        service = AlertService(args.db, args.state_db, settings=settings)
+        service = AlertService(
+            args.db,
+            args.state_db,
+            settings=settings,
+            x_verification=args.enable_x_verification
+            or os.getenv("AP_X_VERIFICATION_ALERTS_ENABLED") == "1",
+        )
     except (ValueError, OSError):
         print(json.dumps({"error": "alert_configuration_unavailable"}))
         return 2
@@ -136,6 +186,10 @@ def main():
     if args.command == "resume":
         with service.store.connect(write=True) as db:
             service.store.set_meta(db, "authorization_blocked", False)
+        if service.x_verification:
+            store = service.x_verification.store
+            with store.connect(write=True) as db:
+                store.set_meta(db, "authorization_blocked", False)
     elif args.command == "test":
         if not settings.enabled or not settings.key:
             print(json.dumps({"error": "alerts_not_enabled"}))

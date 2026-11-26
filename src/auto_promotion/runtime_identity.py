@@ -98,6 +98,7 @@ FINGERPRINT_FILES = (
     "tiktok_messages.py",
     "alert_service.py",
     "alert_rules.py",
+    "alert_x_verification.py",
     "completion_cycles.py",
     "web/app.js",
     "web/engagement.js",
