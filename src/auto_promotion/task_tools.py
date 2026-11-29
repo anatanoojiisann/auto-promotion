@@ -424,7 +424,7 @@ class TaskTools:
             coverage = rows(
                 "SELECT f.* FROM feedback_checks f JOIN items i ON i.id=f.item_id WHERE i.task_id=?"
             )
-            from .phone_receipt_diagnostics import chain
+            from .retired_phone import chain
 
             phone_chain = chain(db, items)
         from .account_blocks import active_block

@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import defaultdict
 
-from .core import Conflict, NotFound
+from .core import Conflict, NotFound, validate_desktop_reply_style
 from .models import CandidateInput, ItemInput, OpportunityInput, TaskInput, canonical, digest
 from .planner import build_plan, content_key
 from .pools import Pools
@@ -36,6 +36,8 @@ class Campaigns:
                     identifier = row["id"]
                     previous = json.loads(row["payload"])
                     if preserve_review:
+                        if "priority" in previous:
+                            payload["priority"] = previous["priority"]
                         for field in (
                             "permission",
                             "permission_evidence",
@@ -235,6 +237,9 @@ class Campaigns:
             raise Conflict("分页范围无效")
 
     def create(self, value):
+        from .aurax_hours import configured_policy
+
+        value = value.model_copy(update={"policy": configured_policy(value.policy, value.name)})
         pool = self.pools.get(value.pool_id)
         if not pool["account_ids"]:
             raise Conflict("号池没有账号")
@@ -788,6 +793,7 @@ class Campaigns:
                 started = child["phase"] in {"discovered", "starting", "ready"}
                 if state == "active" and started:
                     self.engine._integrity(db, child, "discovery_join")
+                    validate_desktop_reply_style(db, child)
             for child in children:
                 if child["state"] in {"cancelled", "completed"}:
                     continue

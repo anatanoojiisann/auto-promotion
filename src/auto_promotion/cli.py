@@ -224,9 +224,9 @@ def main():
         import uvicorn
 
         from .api import create_app
-        from .phone_readiness import load_bindings
-
-        social, reddit = load_bindings(args.phone_social_config, args.phone_reddit_config, parser)
+        if args.phone_rounds or args.phone_social_config is not None or args.phone_reddit_config is not None:
+            parser.error("手机推广已迁入群控，请使用 phone-promotion")
+        social = reddit = None
         uvicorn.run(
             create_app(
                 db_path=args.db,

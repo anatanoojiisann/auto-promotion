@@ -89,7 +89,8 @@ def browser_read_failure_reason(exc, fallback):
             ),
             "BrowserNetworkUnavailable",
         ),
-        (("eacces", "eperm", "access is denied", "permission denied"), "BrowserLocalAccessDenied"),
+        (("eacces", "eperm", "access is denied", "permission denied",
+          "failed to create named pipe", "createprocessw failed: 5"), "BrowserLocalAccessDenied"),
         (("executable doesn't exist",), "BrowserExecutableUnavailable"),
         (
             ("target page, context or browser has been closed", "target closed"),
@@ -148,6 +149,11 @@ def exception_details(exc):
         result.update(read_diagnostics(extra))
     if getattr(exc, "execution_step", None):
         result["execution_step"] = safe_code(exc.execution_step, "unknown")
+    if diagnostic := getattr(exc, "browser_diagnostic", None):
+        result["browser_diagnostic"] = safe_code(diagnostic)
+    exit_code = getattr(exc, "process_exit_code", None)
+    if type(exit_code) is int and -(2 ** 31) <= exit_code < 2 ** 32:
+        result["process_exit_code"] = exit_code
     if isinstance(getattr(exc, "submission_started", None), bool):
         result["submission_started"] = exc.submission_started
     return result

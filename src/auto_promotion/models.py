@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,10 @@ from pydantic import (
 from .text_integrity import validate_outbound_text
 
 PLATFORMS = ("telegram", "reddit", "instagram", "facebook", "x", "discord", "tiktok")
+INTERACTION_ACTIONS = frozenset(
+    {"comment", "manual_comment", "reply", "reply_direct_message", "like", "quote", "repost"}
+)
+DEFAULT_INTERACTION_INTERVAL_SECONDS = (1800, 4200)
 
 
 def telegram_public_handle(target: str) -> bool:
@@ -155,13 +159,18 @@ class AccountUpdate(Model):
 
 class Policy(Model):
     project_id: str = Field(default="default", pattern=r"^[\w-]{1,80}$")
+    promotion_track: Literal["realtime", "high_relevance"] | None = None
+    aurax_round_date: date | None = None
+    local_ig_window_override_until: str | None = None
+    local_facebook_window_override_until: str | None = None
+    local_x_window_override_until: str | None = None
     account_hourly_limit: int | None = Field(default=None, ge=1, le=20)
     account_daily_limit: int | None = Field(default=None, ge=1, le=300)
     execution_channel: Literal["inherit", "cloud", "local"] = "inherit"
     execution_channel_source: str = Field(default="", max_length=240)
     execution_method: Literal["inherit", "api", "browser", "phone"] = "inherit"
     execution_node_os: Literal["any", "windows", "macos"] = "any"
-    dispatch_policy: Literal["legacy", "phone_queue_v1"] = "legacy"
+    dispatch_policy: Literal["legacy", "phone_queue_v1", "desktop_window_v1"] = "legacy"
     outbound_dependency_mode: Literal["published", "finished"] = "published"
     outbound_dependency_deadline: str | None = None
     queries: list[str] = Field(default_factory=list, max_length=20)
@@ -177,6 +186,7 @@ class Policy(Model):
     outbound_after_membership_seconds: int | None = Field(default=None, ge=600, le=604800)
     outbound_after_service_recovery_seconds: int | None = Field(default=None, ge=30, le=86400)
     allow_owned_x_posts: bool = False
+    allow_local_owned_x_posts: bool = False
     outbound_after_task_ids: list[str] = Field(default_factory=list, max_length=50)
     outbound_after_tasks_seconds: int | None = Field(default=None, ge=0, le=604800)
     timezone: str = "Asia/Shanghai"
@@ -185,21 +195,104 @@ class Policy(Model):
     min_interval: int = Field(default=120, ge=0, le=86400)
     ordering_mode: Literal["strict", "independent_accounts"] = "strict"
     pacing_scope: Literal["task", "account"] = "task"
+    interaction_interval_seconds: tuple[StrictInt, StrictInt] | None = None
     quota_snapshot: dict = Field(default_factory=dict)
     daily_limit: int = Field(default=5, ge=1, le=300)
     target_daily_limit: int = Field(default=3, ge=1, le=3)
     user_daily_limit: int = Field(default=2, ge=1, le=3)
     target_allowlist: list[str] = Field(default_factory=list)
 
+    @model_serializer(mode="wrap")
+    def preserve_existing_policy(self, handler):
+        value = handler(self)
+        if self.promotion_track is None:
+            value.pop("promotion_track", None)
+        if self.aurax_round_date is None:
+            value.pop("aurax_round_date", None)
+        else:
+            value["aurax_round_date"] = self.aurax_round_date.isoformat()
+        if self.local_ig_window_override_until is None:
+            value.pop("local_ig_window_override_until", None)
+        if self.local_facebook_window_override_until is None:
+            value.pop("local_facebook_window_override_until", None)
+        if self.local_x_window_override_until is None:
+            value.pop("local_x_window_override_until", None)
+        return value
+
     @model_validator(mode="after")
     def window(self):
         ZoneInfo(self.timezone)
+        if self.aurax_round_date is not None:
+            from .aurax_round_schedule import round_window
+
+            bounds = round_window(self.aurax_round_date)
+            if (
+                self.project_id != "aurax"
+                or self.execution_channel not in ("local", "inherit")
+                or (self.execution_channel == "local" and not self.execution_channel_source.strip())
+                or self.promotion_track not in (None, "high_relevance")
+                or epoch(self.starts_at) != bounds.start.timestamp()
+                or not bounds.start.timestamp() < epoch(self.ends_at) <= bounds.close.timestamp()
+                or any((
+                    self.local_ig_window_override_until,
+                    self.local_facebook_window_override_until,
+                    self.local_x_window_override_until,
+                ))
+            ):
+                raise ValueError("InvalidAuraXRoundWindow")
+        if self.local_ig_window_override_until is not None:
+            until = epoch(self.local_ig_window_override_until)
+            starts = epoch(self.starts_at)
+            if (self.project_id != "aurax" or self.promotion_track != "high_relevance"
+                    or self.execution_channel != "local" or self.execution_method != "browser"
+                    or not self.execution_channel_source.strip()
+                    or not starts < until <= min(epoch(self.ends_at), starts + 4 * 3600)):
+                raise ValueError("InvalidLocalInstagramWindowOverride")
+        if self.local_facebook_window_override_until is not None:
+            starts = epoch(self.starts_at)
+            until = epoch(self.local_facebook_window_override_until)
+            if (
+                self.project_id != "aurax" or self.promotion_track != "high_relevance"
+                or self.execution_channel != "local" or self.execution_method != "browser"
+                or not self.execution_channel_source.strip() or self.local_ig_window_override_until
+                or not starts < until == epoch(self.ends_at) <= starts + 2 * 3600
+            ):
+                raise ValueError("InvalidLocalFacebookWindowOverride")
+        if self.local_x_window_override_until is not None:
+            starts = epoch(self.starts_at)
+            until = epoch(self.local_x_window_override_until)
+            if (
+                self.project_id != "aurax" or self.promotion_track != "high_relevance"
+                or self.execution_channel != "local" or self.execution_method != "browser"
+                or not self.execution_channel_source.strip()
+                or self.local_ig_window_override_until or self.local_facebook_window_override_until
+                or not starts < until == epoch(self.ends_at) <= starts + 2 * 3600
+            ):
+                raise ValueError("InvalidLocalXWindowOverride")
+        if ("dispatch_policy" not in self.model_fields_set and self.execution_channel == "local"
+                and self.execution_method == "browser"):
+            self.dispatch_policy = "desktop_window_v1"
+        if self.interaction_interval_seconds is not None:
+            low, high = self.interaction_interval_seconds
+            if not 1 <= low <= high <= 86400:
+                raise ValueError("互动间隔须为 1 到 86400 秒，且下限不能大于上限")
+        if self.dispatch_policy == "desktop_window_v1" and (
+            self.execution_channel != "local" or self.execution_method == "phone"
+        ):
+            raise ValueError("DesktopWindowRequiresLocalBrowser")
         if self.dispatch_policy == "phone_queue_v1" and (
             self.execution_method != "phone" or self.execution_channel != "local"
         ):
             raise ValueError("DurableQueueRequiresLocalPhone")
         if self.execution_channel_source and self.execution_channel == "inherit":
             raise ValueError("明确的通道指令来源需要同时指定 cloud 或 local，不能跟随默认")
+        if self.allow_local_owned_x_posts and (
+            not self.allow_owned_x_posts
+            or self.execution_channel != "local"
+            or not self.execution_channel_source.strip()
+            or self.daily_limit != 1
+        ):
+            raise ValueError("本机 X 原创发布需要明确的本机任务、指令来源和每日一条任务限制")
         if self.user_daily_limit == 3 and not (
             self.allow_owned_x_posts and self.execution_channel == "cloud" and self.daily_limit == 1
         ):
@@ -311,8 +404,26 @@ class ItemInput(Model):
         return value
 
 
+class DraftItemInput(ItemInput):
+    scheduled_at: str = ""
+
+    @field_validator("scheduled_at")
+    @classmethod
+    def valid_time(cls, value):
+        if value:
+            epoch(value)
+        return value
+
+
 class TaskStateInput(Model):
     state: Literal["paused", "active", "cancelled"]
+
+
+TaskStateReason = Literal["operator_request", "content_review", "maintenance", "other"]
+
+
+class TaskStateChangeInput(TaskStateInput):
+    reason: TaskStateReason | None = None
 
 
 class CandidateInput(Model):
@@ -403,6 +514,7 @@ class OpportunityInput(Model):
     audience: list[str] = Field(default_factory=list, max_length=50)
     confidence: float = Field(default=0.8, ge=0, le=1)
     value: float = Field(default=0.5, ge=0, le=1)
+    priority: Literal["P0", "P1", "P2"] | None = None
     members: int = Field(default=0, ge=0)
     activity: int = Field(default=0, ge=0)
     is_public: bool = True
@@ -420,6 +532,13 @@ class OpportunityInput(Model):
     tiktok_video_id: str = Field(default="", pattern=r"^(?:|[0-9]{1,30})$")
     tiktok_comment_id: str = Field(default="", pattern=r"^(?:|[0-9]{1,30})$")
     tiktok_options: TikTokPostOptions | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_ungraded_payload(self, handler):
+        payload = handler(self)
+        if self.priority is None:
+            payload.pop("priority", None)
+        return payload
 
     @model_validator(mode="after")
     def valid(self):

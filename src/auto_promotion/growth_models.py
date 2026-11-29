@@ -12,7 +12,9 @@ from .models import Model, OpportunityInput, epoch
 
 class GrowthGoal(Model):
     name: str = Field(min_length=1, max_length=160)
-    app_store_url: str
+    app_store_url: str = ""
+    product_kind: Literal["app", "website"] = "app"
+    product_url: str = ""
     mode: Literal["live", "simulation"] = "live"
     starts_at: str
     ends_at: str
@@ -28,6 +30,8 @@ class GrowthGoal(Model):
     @field_validator("app_store_url")
     @classmethod
     def store_url(cls, value):
+        if not value:
+            return value
         url = urlparse(value)
         if (
             url.scheme != "https"
@@ -42,6 +46,12 @@ class GrowthGoal(Model):
     @model_validator(mode="after")
     def window(self):
         ZoneInfo(self.timezone)
+        if self.product_kind == "app" and not self.app_store_url:
+            raise ValueError("AppStoreURLRequired")
+        if self.product_kind == "website":
+            url = urlparse(self.product_url)
+            if url.scheme != "https" or not url.netloc or url.username or url.password or url.fragment:
+                raise ValueError("HTTPSProductURLRequired")
         if epoch(self.ends_at) <= epoch(self.starts_at):
             raise ValueError("结束时间必须晚于开始时间")
         if len(set(self.campaign_ids)) != len(self.campaign_ids):
@@ -62,7 +72,7 @@ class GrowthChannel(Model):
 class ConversionEvent(Model):
     source: str = Field(min_length=1, max_length=80)
     event_id: str = Field(min_length=1, max_length=160)
-    kind: Literal["first_download", "first_generation", "trial_start", "first_charge", "refund"]
+    kind: Literal["first_download", "first_generation", "trial_start", "first_charge", "refund", "first_visit", "add_to_cart", "order"]
     subject_key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,160}$")
     channel_id: str = ""
     occurred_at: str
@@ -81,7 +91,7 @@ class ConversionEvent(Model):
                 raise ValueError("试用事件需要实际试用结束时间")
         elif self.trial_ends_at:
             raise ValueError("仅试用事件填写 trial_ends_at")
-        if self.kind in {"first_charge", "refund"}:
+        if self.kind in {"first_charge", "refund", "order"}:
             if not self.transaction_id or not self.currency or self.amount_minor <= 0:
                 raise ValueError("扣费／退款需要交易编号、币种和真实正金额")
         elif self.transaction_id or self.currency or self.amount_minor:

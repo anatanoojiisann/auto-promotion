@@ -233,6 +233,8 @@ def authorize_known_unsent_retry(db, old_item_id, new_item_id, now, *, source):
         # A progress checkpoint or caller-supplied evidence is never enough.
         from .execution_channels import independent_scope
         from .final_receipts import proof
+        from .local_primary import configured as primary_configured
+        from .local_primary import valid as primary_valid
         from .store import Store
 
         state_row = db.execute("SELECT value FROM meta WHERE key='execution_channel'").fetchone()
@@ -247,15 +249,20 @@ def authorize_known_unsent_retry(db, old_item_id, new_item_id, now, *, source):
             (old["task_id"], old_job["id"]),
         ).fetchone()
         database = db.execute("PRAGMA database_list").fetchone()[2]
+        if primary_configured(db):
+            local_owner = bool(primary_valid(db, old["account_id"]))
+        else:
+            local_owner = bool(
+                state.get("active") == "local"
+                and state.get("offline_only") is True
+                and state.get("authorization") == "local_queue"
+                and state.get("until", 0) > now
+                and old["account_id"] in state.get("account_ids", [])
+                and scope
+                and sorted(scope.get("account_ids", [])) == sorted(state.get("account_ids", []))
+            )
         if not (
-            state.get("active") == "local"
-            and state.get("offline_only") is True
-            and state.get("authorization") == "local_queue"
-            and state.get("until", 0) > now
-            and old["account_id"] in state.get("account_ids", [])
-            and scope
-            and sorted(scope.get("account_ids", [])) == sorted(state.get("account_ids", []))
-            and account_is_x(db, old["account_id"])
+            local_owner and account_is_x(db, old["account_id"])
             and channel
             and channel[0] == "local"
             and local_audit
@@ -334,10 +341,99 @@ def event_id(platform, payload):
     return match[1] if match else None
 
 
-def explicit_unsent_retry_source(db, account, task, payload, item_id):
-    """Return only the exact audited no-submit attempt underlying this retry."""
-    from .deleted_reply_replacement import replacement_proof
+def audited_unsent_retry_chain(db, account, task, payload, item_id):
+    """Revalidate each explicit exact-copy no-submit retry leading to this item."""
     from .models import digest
+
+    source_id = event_id(account["platform"], payload)
+    policy = json.loads(task["policy"]) if isinstance(task["policy"], str) else task["policy"]
+    project = scope_id(db, policy.get("project_id", "default"))
+    intent = db.execute(
+        "SELECT item_id,state FROM interaction_intents WHERE project_id=? AND platform=? AND source_event_id=? AND action_kind='reply'",
+        (project, account["platform"], source_id),
+    ).fetchone()
+    if not source_id or not intent or intent["item_id"] != item_id or intent["state"] not in {"reserved", "claimed"}:
+        return None
+    ignored = {"scheduled_at", "position", "account_label", "platform"}
+    expected = {k: v for k, v in payload.items() if k not in ignored}
+    current_id, current_task, seen, sources = item_id, task["id"], set(), []
+    for _ in range(20):
+        marker = db.execute(
+            "SELECT details FROM audit WHERE task_id=? AND kind='interaction.explicit_unsent_retry_authorized' "
+            "AND json_extract(details,'$.new_item_id')=? ORDER BY id DESC LIMIT 1",
+            (current_task, current_id),
+        ).fetchone()
+        if not marker:
+            transfer = db.execute(
+                "SELECT details FROM audit WHERE task_id=? AND kind='interaction.reservations_transferred' "
+                "AND json_extract(details,'$.replacement_task_id')=? ORDER BY id DESC LIMIT 1",
+                (current_task, current_task),
+            ).fetchone()
+            if not transfer:
+                return sources or None
+            detail = json.loads(transfer[0])
+            current = db.execute("SELECT position FROM items WHERE id=? AND task_id=?", (current_id, current_task)).fetchone()
+            previous_task = db.execute("SELECT state,policy FROM tasks WHERE id=?", (detail.get("source_task_id"),)).fetchone()
+            old = db.execute("SELECT * FROM items WHERE task_id=? AND position=?",
+                             (detail.get("source_task_id"), current["position"] if current else -1)).fetchone()
+            if not current or not previous_task or not old or old["id"] in seen:
+                return None
+            old_payload = json.loads(old["payload"])
+            if (previous_task["state"] not in {"paused", "cancelled", "completed"}
+                    or old["status"] not in {"not_attempted", "missed", "cancelled"}
+                    or old["attempt_id"] or old["external_reference"] or old["account_id"] != account["id"]
+                    or db.execute("SELECT 1 FROM attempts WHERE item_id=?", (old["id"],)).fetchone()
+                    or scope_id(db, json.loads(previous_task["policy"]).get("project_id", "default")) != project
+                    or old["payload_hash"] != digest(old_payload)
+                    or {k: v for k, v in old_payload.items() if k not in ignored} != expected
+                    or event_id(account["platform"], old_payload) != source_id):
+                return None
+            seen.add(old["id"])
+            current_id, current_task = old["id"], old["task_id"]
+            continue
+        proof = json.loads(marker[0])
+        previous_id = proof.get("old_item_id")
+        if previous_id in seen or not previous_id:
+            return None
+        seen.add(previous_id)
+        old = db.execute("SELECT * FROM items WHERE id=?", (previous_id,)).fetchone()
+        if not old:
+            return None
+        previous_payload, result = json.loads(old["payload"]), json.loads(old["result"])
+        previous_task = db.execute("SELECT policy FROM tasks WHERE id=?", (old["task_id"],)).fetchone()
+        if (
+            proof.get("source") != "explicit_user_known_unsent_local_retry"
+            or proof.get("account_id") != account["id"]
+            or proof.get("source_event_id") != source_id
+            or old["account_id"] != account["id"]
+            or old["status"] != "failed_known" or old["external_reference"]
+            or not previous_task or scope_id(db, json.loads(previous_task["policy"]).get("project_id", "default")) != project
+            or old["payload_hash"] != digest(previous_payload)
+            or {k: v for k, v in previous_payload.items() if k not in ignored} != expected
+            or event_id(account["platform"], previous_payload) != source_id
+            or result.get("confirmed_not_submitted") is not True
+            or result.get("submission_started") is not False
+            or proof.get("result_digest") != digest(result)
+            or proof.get("attempt_id") != old["attempt_id"]
+        ):
+            return None
+        attempt = db.execute(
+            "SELECT * FROM attempts WHERE id=? AND item_id=?", (old["attempt_id"], old["id"])
+        ).fetchone()
+        if (not attempt or attempt["account_id"] != old["account_id"]
+                or attempt["task_id"] != old["task_id"] or attempt["outcome"] != "failed_known"
+                or not attempt["finished_at"]):
+            return None
+        sources.append({"item_id": old["id"], "account": old["account_id"], "task": old["task_id"],
+                        "attempt_at": attempt["started_at"], "due_at": old["due_at"],
+                        "target": attempt["target_key"], "user": attempt["user_key"]})
+        current_id, current_task = old["id"], old["task_id"]
+    return None
+
+
+def explicit_unsent_retry_source(db, account, task, payload, item_id):
+    """Return only exact audited no-submit attempts underlying this retry."""
+    from .deleted_reply_replacement import replacement_proof
 
     correction = replacement_proof(db, item_id)
     if correction and correction.get("prior_no_submit_items"):
@@ -364,66 +460,8 @@ def explicit_unsent_retry_source(db, account, task, payload, item_id):
             )
         return {"sources": sources}
 
-    marker = db.execute(
-        "SELECT details FROM audit WHERE task_id=? AND kind='interaction.explicit_unsent_retry_authorized' AND json_extract(details,'$.new_item_id')=? ORDER BY id DESC LIMIT 1",
-        (task["id"], item_id),
-    ).fetchone()
-    if not marker:
-        return None
-    proof = json.loads(marker[0])
-    if (
-        proof.get("source") != "explicit_user_known_unsent_local_retry"
-        or proof.get("account_id") != account["id"]
-        or proof.get("source_event_id") != event_id(account["platform"], payload)
-    ):
-        return None
-    old = db.execute("SELECT * FROM items WHERE id=?", (proof.get("old_item_id"),)).fetchone()
-    if (
-        not old
-        or old["account_id"] != account["id"]
-        or old["status"] != "failed_known"
-        or old["external_reference"]
-        or event_id(account["platform"], json.loads(old["payload"])) != proof["source_event_id"]
-    ):
-        return None
-    result = json.loads(old["result"])
-    if (
-        result.get("confirmed_not_submitted") is not True
-        or result.get("submission_started") is not False
-        or proof.get("result_digest") != digest(result)
-        or proof.get("attempt_id") != old["attempt_id"]
-    ):
-        return None
-    attempt = db.execute(
-        "SELECT * FROM attempts WHERE id=? AND item_id=?", (old["attempt_id"], old["id"])
-    ).fetchone()
-    if (
-        not attempt
-        or attempt["account_id"] != old["account_id"]
-        or attempt["task_id"] != old["task_id"]
-        or attempt["outcome"] != "failed_known"
-        or not attempt["finished_at"]
-    ):
-        return None
-    policy = json.loads(task["policy"]) if isinstance(task["policy"], str) else task["policy"]
-    intent = db.execute(
-        "SELECT item_id,state FROM interaction_intents WHERE project_id=? AND platform=? AND source_event_id=? AND action_kind='reply'",
-        (
-            scope_id(db, policy.get("project_id", "default")),
-            account["platform"],
-            proof["source_event_id"],
-        ),
-    ).fetchone()
-    if not intent or intent["item_id"] != item_id or intent["state"] not in {"reserved", "claimed"}:
-        return None
-    return {
-        "account": old["account_id"],
-        "task": old["task_id"],
-        "attempt_at": attempt["started_at"],
-        "due_at": old["due_at"],
-        "target": attempt["target_key"],
-        "user": attempt["user_key"],
-    }
+    sources = audited_unsent_retry_chain(db, account, task, payload, item_id)
+    return {"sources": sources} if sources else None
 
 
 def intent_blocker(db, account, task, payload, item_id):
@@ -450,6 +488,8 @@ def intent_blocker(db, account, task, payload, item_id):
     from .deleted_reply_replacement import replacement_proof
 
     correction = replacement_proof(db, item_id)
+    retry_chain = audited_unsent_retry_chain(db, account, task, payload, item_id) or []
+    retry_items = {source["item_id"] for source in retry_chain}
     for old in db.execute(
         "SELECT i.id,i.task_id,i.account_id,i.status,i.attempt_id,i.external_reference,i.result,i.payload,t.policy FROM items i JOIN tasks t ON t.id=i.task_id "
         "JOIN accounts a ON a.id=i.account_id WHERE a.platform=? AND i.id<>? AND "
@@ -461,6 +501,8 @@ def intent_blocker(db, account, task, payload, item_id):
             *(p["item_id"] for p in correction.get("prior_no_submit_items", [])),
         }:
             continue  # Exact user-authorized correction with a confirmed deletion receipt.
+        if old["id"] in retry_items:
+            continue
         previous = json.loads(old["result"])
         if (
             old["status"] == "manual_attention"
@@ -478,36 +520,6 @@ def intent_blocker(db, account, task, payload, item_id):
         ).fetchone()
         if proven_not_submitted and retry:
             continue
-        if (
-            old["status"] == "failed_known"
-            and not old["external_reference"]
-            and old["account_id"] == account["id"]
-            and previous.get("submission_started") is False
-            and proven_not_submitted
-        ):
-            from .models import digest
-
-            marker = db.execute(
-                "SELECT details FROM audit WHERE task_id=? AND kind='interaction.explicit_unsent_retry_authorized' AND json_extract(details,'$.old_item_id')=? AND json_extract(details,'$.new_item_id')=? ORDER BY id DESC LIMIT 1",
-                (task["id"], old["id"], item_id),
-            ).fetchone()
-            if marker:
-                evidence = json.loads(marker[0])
-                attempt = db.execute(
-                    "SELECT outcome,finished_at FROM attempts WHERE id=? AND item_id=?",
-                    (old["attempt_id"], old["id"]),
-                ).fetchone()
-                if (
-                    evidence.get("source") == "explicit_user_known_unsent_local_retry"
-                    and evidence.get("account_id") == account["id"]
-                    and evidence.get("source_event_id") == source_id
-                    and evidence.get("attempt_id") == old["attempt_id"]
-                    and evidence.get("result_digest") == digest(previous)
-                    and attempt
-                    and attempt["outcome"] == "failed_known"
-                    and attempt["finished_at"]
-                ):
-                    continue
         if (
             scope_id(db, json.loads(old["policy"]).get("project_id", "default")) == project
             and event_id(account["platform"], json.loads(old["payload"])) == source_id
@@ -556,6 +568,13 @@ def candidate_guard(db, item_id, now):
         return None
     from .interaction_models import InteractionConfig
 
+    if row["primary_product_id"] == "aurax":
+        from .aurax_hours import dispatch_blocker
+
+        # Old joint tasks keep their original project, policy hash and deduplication scope.
+        item = db.execute("SELECT due_at FROM items WHERE id=?", (item_id,)).fetchone()
+        if item and (reason := dispatch_blocker({"project_id": "aurax"}, "", now, item["due_at"])):
+            return reason
     model = InteractionConfig.model_validate_json(row["config"])
     if model.content_queue_only:
         # Production ownership is provenance, not execution authorization.
@@ -576,7 +595,10 @@ def candidate_guard(db, item_id, now):
     if row["priority"] not in {"P0", "P1"} and row["selected_version"] != row["version"]:
         return "manual_selection_required"
     execution = row["execution_account_id"] or row["owner_account_id"]
-    sender = db.execute("SELECT account_id FROM items WHERE id=?", (item_id,)).fetchone()
+    sender = db.execute(
+        "SELECT i.account_id,t.policy FROM items i JOIN tasks t ON i.task_id=t.id WHERE i.id=?",
+        (item_id,),
+    ).fetchone()
     if not sender or sender[0] != execution:
         return "execution_account_mismatch"
     allowed_ids = config["account_ids"]
@@ -628,29 +650,31 @@ def candidate_guard(db, item_id, now):
             and json.loads(row["source"])["url"] not in profile["allowed_targets"]
         ):
             return "account_profile_mismatch"
-    limits = config["publishing"]
-    from .account_daily_local import enabled as local_daily_unlimited
-    from .account_daily_local import item_uses_local_channel
+    if not json.loads(sender["policy"]).get("quota_snapshot", {}).get("interaction_counts_removed"):
+        limits = config["publishing"]
+        from .account_daily_local import enabled as local_daily_unlimited
+        from .account_daily_local import item_uses_local_channel
 
-    for seconds, limit in (
-        (3600, limits["max_per_account_hour"]),
-        (86400, limits["max_per_account_day"]),
-    ):
-        if (
-            seconds == 86400
-            and local_daily_unlimited(db, account["platform"])
-            and item_uses_local_channel(db, item_id, execution, now)
+        for seconds, limit in (
+            (3600, limits["max_per_account_hour"]),
+            (86400, limits["max_per_account_day"]),
         ):
-            continue
-        if limit is None:
-            continue
-        start = now - 3600 if seconds == 3600 else now - now % 86400
-        used = db.execute(
-            "SELECT count(*) FROM attempts WHERE account_id=? AND item_id<>? AND started_at>=? AND outcome<>'failed_known'",
-            (row["owner_account_id"], item_id, start),
-        ).fetchone()[0]
-        if used >= limit:
-            return "activity_limit"
+            if (
+                seconds == 86400
+                and local_daily_unlimited(db, account["platform"], account["id"])
+                and item_uses_local_channel(db, item_id, execution, now)
+            ):
+                continue
+            if limit is None:
+                continue
+            start = now - 3600 if seconds == 3600 else now - now % 86400
+            used = db.execute(
+                "SELECT count(*) FROM attempts WHERE account_id=? AND item_id<>? AND started_at>=? AND outcome<>'failed_known'",
+                (row["owner_account_id"], item_id, start),
+            ).fetchone()[0]
+            if used >= limit:
+                return "activity_limit"
+
     from datetime import datetime
     from zoneinfo import ZoneInfo
 

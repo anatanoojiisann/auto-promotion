@@ -13,6 +13,50 @@ from .routing import route_for, task_route
 from .store import Store
 
 LEASE_SECONDS = 180
+LOCAL_PRIMARY_AUTHORIZATION_NOT_REQUIRED = "LocalPrimaryTaskAuthorizationNotRequired"
+
+
+class LocalPrimaryAuthorizationNotRequired(CloudUnavailable):
+    def __init__(self):
+        super().__init__(LOCAL_PRIMARY_AUTHORIZATION_NOT_REQUIRED)
+
+
+def close_obsolete_requests(db, now):
+    db.execute(
+        "UPDATE channel_authorization_requests SET state='not_required',updated_at=? "
+        "WHERE state='pending' AND owner IS NULL AND lease_until<=? AND error=?",
+        (now, now, LOCAL_PRIMARY_AUTHORIZATION_NOT_REQUIRED),
+    )
+
+
+def pending_account_request(db, identity, now):
+    row = db.execute(
+        "SELECT task_id,state,error,until_at FROM channel_authorization_requests "
+        "WHERE identity_key=? AND state IN ('leased','pending') AND until_at>? "
+        "AND NOT (state='pending' AND owner IS NULL AND lease_until<=? AND COALESCE(error,'')=?)",
+        (identity, now, now, LOCAL_PRIMARY_AUTHORIZATION_NOT_REQUIRED),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _primary_authorization_result(db, task, account_id):
+    from .local_primary import valid
+
+    grant = valid(db, account_id)
+    if not grant:
+        raise CloudUnavailable("LocalPrimaryAccountNotAuthorized")
+    return {
+        "authorized": True,
+        "authorization_only": True,
+        "account_id": account_id,
+        "task_id": task["id"],
+        "generation": grant["generation"],
+        "until": epoch(json.loads(task["policy"])["ends_at"]),
+        "request_id": None,
+        "attempt_created": False,
+        "status": "not_required",
+        "reason": LOCAL_PRIMARY_AUTHORIZATION_NOT_REQUIRED,
+    }
 
 
 def _handoff_key(task_id, account_id, item_id):
@@ -369,6 +413,8 @@ def authorize_local_channel(engine, task_id, account_id, *, coordinate_once=Fals
     ):
         raise ValueError("ExplicitLocalCoordinationRequired")
     now = engine.clock()
+    from .local_primary import configured
+
     with engine.store.connect() as db:
         validate_scope(engine, db, task_id, account_id, now)
     store_id = binding(engine)
@@ -376,6 +422,8 @@ def authorize_local_channel(engine, task_id, account_id, *, coordinate_once=Fals
     owner = uuid.uuid4().hex
     with engine.store.connect(write=True) as db:
         task, account = validate_scope(engine, db, task_id, account_id, now)
+        close_obsolete_requests(db, now)
+        primary = configured(db)
         identity = route_for(account).identity
         # Cover aliases as well as the account selected by the user.
         if db.execute(
@@ -397,9 +445,11 @@ def authorize_local_channel(engine, task_id, account_id, *, coordinate_once=Fals
             prior
             and prior["state"] == "pending"
             and prior["until_at"] > now
-            and prior["task_id"] != task_id
+            and (primary or prior["task_id"] != task_id)
         ):
             raise CloudUnavailable("TaskChannelHandoffPending")
+        if primary:
+            return _primary_authorization_result(db, task, account_id)
         request_id = prior["id"] if prior and prior["task_id"] == task_id else uuid.uuid4().hex
         until = epoch(json.loads(task["policy"])["ends_at"])
         db.execute(
@@ -484,12 +534,17 @@ def authorize_local_channel(engine, task_id, account_id, *, coordinate_once=Fals
         }
     except Exception as exc:
         code = safe_channel_code(str(exc))
+        no_coordination = isinstance(exc, LocalPrimaryAuthorizationNotRequired)
         with engine.store.connect(write=True) as db:
             db.execute(
-                "UPDATE channel_authorization_requests SET state='pending',owner=NULL,"
+                "UPDATE channel_authorization_requests SET state=?,owner=NULL,"
                 "lease_until=0,error=?,updated_at=? WHERE id=? AND owner=?",
-                (code, engine.clock(), request_id, owner),
+                ("not_required" if no_coordination else "pending", code, engine.clock(), request_id, owner),
             )
+        if no_coordination:
+            with engine.store.connect() as db:
+                task, _ = validate_scope(engine, db, task_id, account_id, engine.clock())
+                return _primary_authorization_result(db, task, account_id)
         if isinstance(exc, CloudUnavailable) and str(exc) == code:
             raise
         raise CloudUnavailable(code) from None

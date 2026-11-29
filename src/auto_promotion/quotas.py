@@ -4,7 +4,14 @@ import json
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 
-from .models import ExecutionSettings, QuotaLimit, canonical, digest, telegram_target_aliases
+from .models import (
+    INTERACTION_ACTIONS,
+    ExecutionSettings,
+    QuotaLimit,
+    canonical,
+    digest,
+    telegram_target_aliases,
+)
 
 # A manual handoff has not contacted the platform. Keep its audit attempt, but do
 # not charge a delivery until a manual outcome or an actual submission is recorded.
@@ -41,6 +48,11 @@ def scopes(db, account, task, payload, *, include_local_override=True):
     policy = task["policy"]
     if isinstance(policy, str):
         policy = json.loads(policy)
+    if (
+        payload.get("action") in INTERACTION_ACTIONS
+        and policy.get("quota_snapshot", {}).get("interaction_counts_removed") is True
+    ):
+        return []
     current = settings(db)
     snapshot = policy.get("quota_snapshot", {})
     approved = snapshot.get("execution") or ExecutionSettings().model_dump()
@@ -52,7 +64,17 @@ def scopes(db, account, task, payload, *, include_local_override=True):
             account["id"],
             {
                 "daily": None
-                if include_local_override and enabled(db, platform)
+                if (
+                    include_local_override
+                    and enabled(db, platform, account["id"])
+                    and (
+                        platform != "facebook"
+                        or (
+                            policy.get("execution_channel") == "local"
+                            and policy.get("execution_method") == "browser"
+                        )
+                    )
+                )
                 else min(
                     account["daily_limit"],
                     policy.get("account_daily_limit") or account["daily_limit"],
@@ -244,6 +266,8 @@ def check_claim(db, account, task, payload, due, now, item_id, *, details=None):
     from .interaction_intents import explicit_unsent_retry_source
 
     limits = scopes(db, account, task, payload)
+    if not limits:
+        return None
     proof = explicit_unsent_retry_source(db, account, task, payload, item_id)
 
     # Project historical @handle/URL records onto the current candidate at claim time.

@@ -7,14 +7,16 @@ import re
 import sqlite3
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .content_schema import SCHEMA as CONTENT_SCHEMA
+from .local_schema import SCHEMA as LOCAL_SCHEMA
 from .models import canonical
 
 SCHEMA = (
     CONTENT_SCHEMA
+    + LOCAL_SCHEMA
     + """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cloud_sync_records(
@@ -278,6 +280,17 @@ class Store:
 
     def __init__(self, path: str | Path, *, initialize=True):
         self.path = str(Path(path).resolve())
+        existing = Path(self.path)
+        if existing.is_file():
+            with closing(sqlite3.connect(existing.as_uri() + "?mode=ro", uri=True)) as check:
+                if check.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                ).fetchone():
+                    product = check.execute(
+                        "SELECT value FROM meta WHERE key='product_owner'"
+                    ).fetchone()
+                    if product and product[0] != "auto-promotion":
+                        raise ValueError("PromotionDatabaseOwnershipMismatch")
         if not initialize:
             if not Path(self.path).is_file():
                 raise FileNotFoundError(self.path)

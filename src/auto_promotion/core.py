@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import quotas
+from .aurax_hours import RULES as AURAX_RULES, configured_policy, dispatch_blocker, draft_blocker, next_publish_at
 from .account_blocks import FIELDS as BLOCK_FIELDS
 from .backends.common import (
     BackendError,
@@ -24,14 +25,17 @@ from .backends.common import (
     read_profile,
     x_post_weight,
 )
-from .delivery_policy import durable, late
+from .delivery_policy import durable, interaction_delay, late, pacing_floor
+from .desktop_reply_style import pending_issues as desktop_reply_issues
 from .dispatcher import AccountBusy, AccountLanes
 from .execution_diagnostics import FIELDS, admission_failure_reason, safe_code
 from .models import (
     CAPABILITIES,
+    INTERACTION_ACTIONS,
     AccountInput,
     AccountUpdate,
     CandidateInput,
+    DraftItemInput,
     ExecutionSettings,
     ItemInput,
     TaskInput,
@@ -66,6 +70,18 @@ class InvalidOutboundText(Conflict):
     reason = "outbound_text_encoding_invalid"
 
 
+class DesktopReplyStyleConflict(Conflict):
+    def __init__(self, item, reason):
+        self.reason = reason
+        super().__init__(f"{REASONS[reason]}（{item}）")
+
+
+def validate_desktop_reply_style(db, task, entries=None):
+    issues = desktop_reply_issues(db, task, entries)
+    if issues:
+        raise DesktopReplyStyleConflict(*next(iter(issues.items())))
+
+
 TERMINAL = {
     "confirmed",
     "scheduled",
@@ -94,6 +110,7 @@ class Engine:
         self.media_root = Path(media_root or Path(store.path).parent / "media").resolve()
         self.media_root.mkdir(parents=True, exist_ok=True)
         self.lanes = AccountLanes(store)
+        self.local_browser_checks = None
 
     def execution_settings(self):
         with self.store.connect() as db:
@@ -136,7 +153,7 @@ class Engine:
         from .account_daily_local import enabled as local_daily_unlimited
 
         with self.store.connect() as db:
-            value["daily_limit_unlimited_locally"] = local_daily_unlimited(db, value["platform"])
+            value["daily_limit_unlimited_locally"] = local_daily_unlimited(db, value["platform"], value["id"])
         from .health_checks import probe_key, state
 
         value["connection_state"] = state(value, self.clock())
@@ -148,6 +165,19 @@ class Engine:
         ):
             value["connection_state"] = "unverified"
         value["capabilities"] = sorted(CAPABILITIES[value["platform"]])
+        from .retired_phone import account_retired
+
+        if account_retired(value):
+            value.update(
+                execution_backend="retired_phone",
+                capabilities=[],
+                automatic_actions=[],
+                writable=False,
+                outbound_block=None,
+                connection_state="migrated",
+                migration_reason="PhonePromotionMigrated",
+            )
+            return value
         value["automatic_actions"] = automatic_actions(value)
         if value["platform"] in {"facebook", "instagram", "tiktok"}:
             connection = self.store.one(
@@ -689,6 +719,8 @@ class Engine:
                 "status": "unavailable",
                 "connection_state": category(stopped["reason"]),
                 "writable": False,
+                "block_recheck_available": not account["disabled"]
+                and account["cooldown_until"] <= self.clock(),
                 "health": {**account["health"], **stopped, "probe_cached": True},
             }
         if account["disabled"] or account["cooldown_until"] > self.clock():
@@ -701,6 +733,10 @@ class Engine:
         ):
             return {**account, "health": {**account["health"], "probe_cached": True}}
         try:
+            if self.local_browser_checks and not recovery and task_id is None:
+                hosted = self.local_browser_checks.check(account, force=force)
+                if hosted is not None:
+                    return hosted
             method = self._execution_method(task_id) if task_id else "inherit"
             route = task_route(account, {}, method, self.adapters)
             with self.lanes.acquire(account_id, resource=route.resource):
@@ -762,9 +798,12 @@ class Engine:
         except AccountBusy:
             return {**account, "writable": False, "connection_state": "busy"}
         except Conflict as exc:
+            details = getattr(exc, "read_diagnostics", {})
             result = {
                 "healthy": False,
                 "reason": safe_code(getattr(exc, "safe_code", None), "connection_unavailable"),
+                **{key: details[key] for key in ("exception_type", "execution_step", "browser_diagnostic",
+                                                "process_exit_code") if key in details},
             }
         if result.get("reason") == "AccountBusy":
             return {
@@ -785,10 +824,13 @@ class Engine:
                 "reason",
                 "execution_step",
                 "exception_type",
+                "browser_diagnostic",
+                "process_exit_code",
             )
-            if key in result
+            if key in result and (key != "process_exit_code" or
+                                 (type(result[key]) is int and -(2 ** 31) <= result[key] < 2 ** 32))
         }
-        for field in ("reason", "execution_step", "exception_type"):
+        for field in ("reason", "execution_step", "exception_type", "browser_diagnostic"):
             if field in health:
                 health[field] = safe_code(health[field], "unverified")
         observed_identity = result.get("account_identity")
@@ -932,6 +974,10 @@ class Engine:
         from .account_blocks import active_block
 
         account = self.account(account_id)
+        if self.local_browser_checks and account.get("outbound_block"):
+            hosted = self.local_browser_checks.check(account, recovery=True)
+            if hosted is not None:
+                return hosted
         with self.lanes.acquire(account_id, resource=route_for(account, {}).resource):
             with self.store.connect() as db:
                 block = active_block(db, account_id, self.clock())
@@ -1044,10 +1090,56 @@ class Engine:
                     db.execute("UPDATE accounts SET disabled=1 WHERE id=?", (account_id,))
                 Store.audit(db, "account.cooldown", {"account_id": account_id, "until": until})
 
+    def validate_x_original_channel(self, accounts, policy):
+        """Apply the same ownership rules before preparing or creating a task."""
+        if policy.allow_owned_x_posts and any(a["platform"] != "x" for a in accounts):
+            raise Conflict("自有 X 原创发布任务只能选择 X 账号")
+        if (
+            policy.allow_owned_x_posts
+            and accounts[0]["mode"] == "live"
+            and policy.execution_channel != "cloud"
+        ):
+            if not (
+                policy.execution_channel == "local"
+                and policy.allow_local_owned_x_posts
+                and len(accounts) == 1
+            ):
+                raise Conflict("X 原创发布需要在线队列或明确授权的本机独占账号")
+            from .local_primary import configured, valid
+
+            with self.store.connect() as db:
+                if not configured(db) or not valid(db, accounts[0]["id"]):
+                    raise Conflict("本机 X 原创发布缺少当前账号的有效独占授权")
+
     def create_task(self, value: TaskInput, *, interaction_claim=None, content_claim=None):
+        value = value.model_copy(update={"policy": configured_policy(value.policy, value.name)})
+        if (
+            value.policy.execution_method == "phone"
+            or value.policy.dispatch_policy == "phone_queue_v1"
+        ):
+            raise Conflict("PhonePromotionMigrated")
         if len(set(value.account_ids)) != len(value.account_ids):
             raise Conflict("任务账号不能重复")
         accounts = [self.account(a) for a in value.account_ids]
+        if value.policy.aurax_round_date and any(
+            account["platform"] not in {"x", "instagram", "facebook"} for account in accounts
+        ):
+            raise Conflict("AuraXRoundRequiresSupportedDesktopAccounts")
+        if (value.policy.aurax_round_date and any(a["mode"] == "live" for a in accounts)
+                and value.policy.execution_channel != "local"):
+            raise Conflict("AuraXRoundRequiresScopedLocalExecution")
+        if value.policy.local_ig_window_override_until and (
+            len(accounts) != 1 or accounts[0]["platform"] != "instagram"
+        ):
+            raise Conflict("LocalInstagramWindowOverrideRequiresOneInstagramAccount")
+        if value.policy.local_facebook_window_override_until and (
+            len(accounts) != 1 or accounts[0]["platform"] != "facebook" or accounts[0]["mode"] != "live"
+        ):
+            raise Conflict("LocalFacebookWindowOverrideRequiresOneLiveFacebookAccount")
+        if value.policy.local_x_window_override_until and (
+            len(accounts) != 1 or accounts[0]["platform"] != "x" or accounts[0]["mode"] != "live"
+        ):
+            raise Conflict("LocalXWindowOverrideRequiresOneLiveXAccount")
         if any(a["health"].get("reason") == "DuplicatePlatformIdentity" for a in accounts):
             raise Conflict("任务包含重复绑定的平台身份，请使用已核验的原账号")
         if len({a["mode"] for a in accounts}) != 1:
@@ -1056,14 +1148,7 @@ class Engine:
             raise Conflict("真实任务最小发送间隔为 120 秒")
         if value.policy.max_joins and not any(a["platform"] == "telegram" for a in accounts):
             raise Conflict("只有 Telegram 支持入群")
-        if value.policy.allow_owned_x_posts and any(a["platform"] != "x" for a in accounts):
-            raise Conflict("自有 X 原创发布任务只能选择 X 账号")
-        if (
-            value.policy.allow_owned_x_posts
-            and accounts[0]["mode"] == "live"
-            and value.policy.execution_channel != "cloud"
-        ):
-            raise Conflict("X 原创发布需要明确选择在线队列")
+        self.validate_x_original_channel(accounts, value.policy)
         if value.policy.outbound_after_task_ids:
             if len(accounts) != 1 or not value.policy.allow_owned_x_posts:
                 raise Conflict("完成互动后发布需要一个账号及自有 X 原创发布选项")
@@ -1093,7 +1178,10 @@ class Engine:
         ]
         policy = value.policy.model_dump()
         # Only the server can capture limits; callers cannot pre-authorize a future increase.
-        policy["quota_snapshot"] = {"execution": self.execution_settings()}
+        policy["quota_snapshot"] = {
+            "execution": self.execution_settings(),
+            "interaction_counts_removed": True,
+        }
         envelope = {"accounts": snapshot, "policy": policy}
         task_id = "AP-" + uuid.uuid4().hex[:14].upper()
         now = self.clock()
@@ -1189,8 +1277,16 @@ class Engine:
         result["legacy_source"] = (
             {**history, "details": json.loads(history["details"])} if history else None
         )
-        result["desktop_execution"] = any(
-            route_for(self.account(a)).transport == "desktop" for a in result["account_ids"]
+        from .retired_phone import task_retired
+
+        migrated = task_retired(self, result)
+        result["phone_promotion_migrated"] = migrated
+        result["desktop_execution"] = (
+            False
+            if migrated
+            else any(
+                route_for(self.account(a)).transport == "desktop" for a in result["account_ids"]
+            )
         )
         from .delivery_summary import summarize
 
@@ -1204,9 +1300,16 @@ class Engine:
         from .task_channels import snapshot
         from .task_lifecycle import receipt_summary
 
-        result["channel"] = snapshot(self, result)
+        result["channel"] = (
+            {"state": "migrated", "blocking_reason": "PhonePromotionMigrated", "accounts": []}
+            if migrated
+            else snapshot(self, result)
+        )
         result["receipt_summary"] = receipt_summary(result["items"])
         result["readiness"] = self.readiness(result)
+        from .task_progress import progress
+
+        result["progress"] = progress(self, result)
         reply = self.store.one(
             "SELECT r.event_id,r.platform,r.account_id,i.payload FROM reply_inbox r "
             "JOIN items i ON i.id=r.item_id WHERE r.followup_task_id=? LIMIT 1",
@@ -1238,6 +1341,16 @@ class Engine:
     def readiness(self, task):
         """Report every local prerequisite without checking a real account or sending."""
 
+        from .retired_phone import task_retired
+
+        if task_retired(self, task):
+            task["account_checks"] = []
+            return {
+                "ready": False,
+                "blockers": ["PhonePromotionMigrated"],
+                "item_blockers": [],
+                "owner": "phone-agent-platform",
+            }
         accounts = [self.account_readiness(task, self.account(a)) for a in task["account_ids"]]
         blockers = []
         if task["state"] != "active":
@@ -1254,6 +1367,7 @@ class Engine:
         with self.store.connect() as db:
             raw_task = db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
             _, dependency_reason = publication_schedule(db, raw_task, self.clock())
+            reply_issues = desktop_reply_issues(db, raw_task)
             for item in task["items"]:
                 if item["status"] != "not_attempted":
                     continue
@@ -1267,6 +1381,9 @@ class Engine:
                             "message": REASONS[InvalidOutboundText.reason],
                         }
                     )
+                    continue
+                if reason := reply_issues.get(item["id"]):
+                    items.append({"item_id": item["id"], "reason": reason, "message": REASONS[reason]})
                     continue
                 from .interaction_intents import intent_blocker
 
@@ -1355,6 +1472,7 @@ class Engine:
                 digest(p) != r["payload_hash"] for p, r in zip(payloads, rows)
             ):
                 raise Conflict("执行项与已启动清单不一致")
+            validate_desktop_reply_style(db, task)
         return policy
 
     def _check_start_accounts(self, task, *, refresh=True):
@@ -1380,6 +1498,14 @@ class Engine:
                     task["id"],
                     self.clock(),
                 )
+            return
+        if (task["policy"].get("ordering_mode") == "independent_accounts"
+                and task["policy"].get("execution_channel") == "local"
+                and task["policy"].get("execution_method") != "phone"):
+            checks = [self.account_readiness(task, self.account(aid)) for aid in task["account_ids"]]
+            with self.store.connect(write=True) as db:
+                Store.audit(db, "task.account_check", {
+                    "accounts": checks, "reason": "fresh_observation_at_execution"}, task["id"], self.clock())
             return
         checks = []
         for account_id in task["account_ids"]:
@@ -1432,6 +1558,10 @@ class Engine:
             for account_id in json.loads(task["account_ids"]):
                 if self.account(account_id)["disabled"]:
                     raise Conflict("AccountDisabled")
+            return
+        if (json.loads(task["policy"]).get("ordering_mode") == "independent_accounts"
+                and json.loads(task["policy"]).get("execution_channel") == "local"
+                and json.loads(task["policy"]).get("execution_method") != "phone"):
             return
         for account_id in json.loads(task["account_ids"]):
             check = self.account_readiness(dict(task), self.account(account_id))
@@ -1519,6 +1649,11 @@ class Engine:
         _expected_stop_revision=None,
     ):
         """Persist an explicit start; no approval phrases or approval rows are required."""
+        from .local_release_control import outbound_blocker
+
+        with self.store.connect() as db:
+            if reason := outbound_blocker(db):
+                raise Conflict(reason)
         if self.store.one(
             "SELECT 1 FROM meta_browser_history h JOIN items i ON i.id=h.item_id WHERE i.task_id=? "
             "UNION SELECT 1 FROM meta_browser_sources WHERE task_id=? LIMIT 1",
@@ -1535,7 +1670,7 @@ class Engine:
                 _transition["changed"] = False
             return self.task(task_id)
         task = self.task(task_id)
-        from .phone_rounds import submission_blocker
+        from .retired_phone import submission_blocker
 
         with self.store.connect() as db:
             reason = submission_blocker(db, task_id, self.clock())
@@ -1578,7 +1713,7 @@ class Engine:
                 raise Conflict("任务已暂停或启动状态已变化")
             if task["state"] in {"cancelled", "completed"}:
                 raise Conflict("任务已结束")
-            from .phone_rounds import submission_blocker
+            from .retired_phone import submission_blocker
 
             reason = submission_blocker(db, task_id, self.clock())
             if reason:
@@ -1598,6 +1733,8 @@ class Engine:
             ):
                 raise Conflict("开始请求期间清单或配置已变化，请刷新后再开始")
             self._validate_start_accounts(task)
+            if sending:
+                validate_desktop_reply_style(db, task)
             from .channel_decisions import freeze
 
             freeze(db, task, self.clock(), source=source, actor=actor)
@@ -1677,6 +1814,8 @@ class Engine:
                         else:
                             self._freeze_manifest(db, task)
                             phase = "ready"
+                if reason := outbound_blocker(db):
+                    raise Conflict(reason)
                 db.execute(
                     "UPDATE tasks SET state='active',phase=?,updated_at=? WHERE id=?",
                     (phase, self.clock(), task_id),
@@ -1701,7 +1840,7 @@ class Engine:
                         task_id,
                         self.clock(),
                     )
-            from .temporal_tasks import request_registered
+            from .retired_phone import request_registered
 
             request_registered(self, db, task_id)
         return self.task(task_id)
@@ -1719,6 +1858,10 @@ class Engine:
         row = rows[0]
         if row["attempt_id"] or row["status"] != "not_attempted":
             raise Conflict("已尝试的项目不能重新计算发布时间")
+        allowed = next_publish_at(due, policy, task["name"])
+        if allowed != due and allowed >= epoch(policy["ends_at"]):
+            raise Conflict("依赖完成后，任务有效期内没有可用的发布时段")
+        due = allowed
         if row["due_at"] == due:
             return
         payload = json.loads(row["payload"])
@@ -1812,6 +1955,10 @@ class Engine:
                 )
             if item["account_id"] in last_by_account:
                 due = max(due, last_by_account[item["account_id"]] + gap)
+            allowed = next_publish_at(due, policy, task["name"])
+            if allowed != due and allowed >= epoch(policy["ends_at"]):
+                raise Conflict("入群等待结束后，任务有效期内没有可用的发布时段")
+            due = allowed
             previous_due, last_by_account[item["account_id"]] = due, due
             if due == item["due_at"]:
                 continue
@@ -1893,7 +2040,16 @@ class Engine:
             raise InvalidOutboundText(str(exc)) from None
         if value.account_id not in task["account_ids"]:
             raise Conflict("账号不在该任务范围内")
+        if task["policy"].get("local_facebook_window_override_until") and value.action != "comment":
+            raise Conflict("LocalFacebookWindowOverrideRequiresComment")
+        if task["policy"].get("local_x_window_override_until") and value.action != "reply":
+            raise Conflict("LocalXWindowOverrideRequiresReply")
         account = account or self.account(value.account_id)
+        if task["policy"].get("aurax_round_date"):
+            actions = {"x": {"reply"}, "instagram": {"comment", "reply"},
+                       "facebook": {"comment", "reply"}}
+            if value.action not in actions.get(account["platform"], set()):
+                raise Conflict("AuraXRoundRequiresReplyOrComment")
         if (
             account["mode"] == "live"
             and account["platform"] != "reddit"
@@ -1902,7 +2058,7 @@ class Engine:
                 or task["policy"].get("execution_method") == "phone"
             )
         ):
-            from .phone_social import validate_item as validate_phone_item
+            from .retired_phone import validate_item as validate_phone_item
 
             try:
                 validate_phone_item(account, value.model_dump())
@@ -1980,6 +2136,9 @@ class Engine:
             raise Conflict("DurableQueueDoesNotChangeNativeSchedules")
         if not epoch(policy["starts_at"]) <= epoch(value.scheduled_at) < epoch(policy["ends_at"]):
             raise Conflict("计划时间超出任务执行窗口")
+        due = epoch(value.scheduled_at)
+        if next_publish_at(due, policy, task.get("name", "")) != due:
+            raise Conflict(REASONS["aurax_scheduled_outside_window"])
         if not target_allowed(account["platform"], value.target, policy["target_allowlist"]):
             raise Conflict("目标不在任务的目标边界内")
         if RISK.search(value.target):
@@ -2028,7 +2187,7 @@ class Engine:
 
             try:
                 if task["policy"].get("execution_method") == "phone":
-                    from .phone_social import validate_item as validate_phone_item
+                    from .retired_phone import validate_item as validate_phone_item
 
                     validate_phone_item(account, value.model_dump())
                 elif account.get("execution_backend") == "phone":
@@ -2226,6 +2385,10 @@ class Engine:
         task = self.task(task_id)
         if not values or len(values) > 200:
             raise Conflict("每批需要 1–200 个执行项")
+        if task["policy"].get("allow_local_owned_x_posts") and (
+            len(values) != 1 or values[0].action != "post" or not values[0].target_owned
+        ):
+            raise Conflict("本机 X 原创任务需要且只允许一条自有账号原创推文")
         if task["policy"].get("user_daily_limit") == 3 and (
             len(values) != 1 or values[0].action != "post" or not values[0].target_owned
         ):
@@ -2238,6 +2401,39 @@ class Engine:
         last_by_account = {}
         payloads = []
         for index, value in enumerate(values):
+            if not value.scheduled_at:
+                if value.action not in INTERACTION_ACTIONS:
+                    raise Conflict("此动作需要明确的计划时间")
+                account = self.account(value.account_id)
+                due = max(epoch(task["policy"]["starts_at"]), self.clock(), previous_due)
+                previous = (
+                    previous_due
+                    if task["policy"].get("pacing_scope", "task") == "task"
+                    else last_by_account.get(value.account_id, 0)
+                )
+                if previous:
+                    due = max(
+                        due,
+                        previous
+                        + interaction_delay(
+                            task["policy"],
+                            pacing_floor(task["policy"], value.action, account["min_interval"]),
+                        ),
+                    )
+                if value.account_id in last_by_account:
+                    due = max(
+                        due,
+                        last_by_account[value.account_id]
+                        + pacing_floor(task["policy"], value.action, account["min_interval"]),
+                    )
+                due = next_publish_at(due, task["policy"], task["name"])
+                value = value.model_copy(
+                    update={"scheduled_at": datetime.fromtimestamp(due, timezone.utc).isoformat()}
+                )
+            if isinstance(value, DraftItemInput):
+                value = ItemInput(**value.model_dump())
+            if reason := draft_blocker(task["policy"], task["name"], epoch(value.scheduled_at), self.clock()):
+                raise Conflict(REASONS[reason])
             if not value.target:
                 account = self.account(value.account_id)
                 if account["platform"] != "tiktok" or route_for(account).transport not in {
@@ -2270,10 +2466,10 @@ class Engine:
             if (
                 index
                 and task["policy"].get("pacing_scope", "task") == "task"
-                and due - previous_due < task["policy"]["min_interval"]
+                and due - previous_due < pacing_floor(task["policy"], value.action)
             ):
                 raise Conflict("执行项之间短于任务最小间隔")
-            gap = max(task["policy"]["min_interval"], account["min_interval"])
+            gap = pacing_floor(task["policy"], value.action, account["min_interval"])
             if (
                 value.account_id in last_by_account
                 and due - last_by_account[value.account_id] < gap
@@ -2307,6 +2503,9 @@ class Engine:
                 raise Conflict("清单已经冻结；变更内容请创建新任务")
             if row["campaign_id"] and any(not p.get("opportunity_id") for p in payloads):
                 raise Conflict("活动执行项必须关联已分配的共享内容")
+            validate_desktop_reply_style(
+                db, row, ((i, payload, "not_attempted") for i, payload in enumerate(payloads, 1))
+            )
             if (
                 not content_claim
                 and db.execute(
@@ -2354,6 +2553,9 @@ class Engine:
                         "UPDATE campaign_assignments SET item_id=(SELECT id FROM items WHERE task_id=? AND position=?) WHERE id=?",
                         (task_id, payload["position"], assignment["id"]),
                     )
+            from .promotion_links import link_items
+
+            link_items(db, task_id, self.clock())
             Store.audit(db, "items.saved", {"count": len(payloads)}, task_id, self.clock())
         return self.task(task_id)
 
@@ -2373,8 +2575,9 @@ class Engine:
             self._integrity(db, row, "discovery_join")
             if row["state"] in {"cancelled", "completed"}:
                 raise Conflict("任务已结束")
+            validate_desktop_reply_style(db, row)
             self._freeze_manifest(db, row)
-        from .temporal_tasks import auto_register_new_phone_task
+        from .retired_phone import auto_register_new_phone_task
 
         auto_register_new_phone_task(self, task_id)
         return self.task(task_id)
@@ -2416,7 +2619,11 @@ class Engine:
             db, "manifest.frozen", {"hash": h, "count": len(items)}, row["id"], self.clock()
         )
 
-    def change_state(self, task_id, state):
+    def change_state(self, task_id, state, *, source="internal", reason=None):
+        stop_revision = self._start_stop_revision(task_id) if state == "active" else None
+        audit_details = {"source": source}
+        if reason is not None:
+            audit_details["reason"] = reason
         if state in {"paused", "cancelled"}:
             service = getattr(self.adapters, "phone_social", None)
             pause_receipts = getattr(service, "pause_receipts", None)
@@ -2440,7 +2647,12 @@ class Engine:
                     Store.audit(
                         db,
                         "task.cancelled",
-                        {"execution_already_finished": True, "receipts_preserved": True},
+                        {
+                            **audit_details,
+                            "previous_state": row["state"],
+                            "execution_already_finished": True,
+                            "receipts_preserved": True,
+                        },
                         task_id,
                         self.clock(),
                     )
@@ -2462,8 +2674,11 @@ class Engine:
             if row["state"] in {"cancelled", "completed"}:
                 raise Conflict("已结束任务不可恢复")
             if state == "active":
+                if self._start_stop_revision(task_id, db) != stop_revision:
+                    raise Conflict("恢复请求期间任务收到新的暂停指令，请刷新任务状态")
                 self._integrity(db, row, "discovery_join")
                 self._validate_start_accounts(row)
+                validate_desktop_reply_style(db, row)
             db.execute(
                 "UPDATE tasks SET state=?,updated_at=? WHERE id=?", (state, self.clock(), task_id)
             )
@@ -2483,7 +2698,11 @@ class Engine:
             Store.audit(
                 db,
                 "task." + state,
-                {"native_schedules": "already submitted schedules require platform reconciliation"},
+                {
+                    **audit_details,
+                    "previous_state": row["state"],
+                    "native_schedules": "already submitted schedules require platform reconciliation",
+                },
                 task_id,
                 self.clock(),
             )
@@ -2642,6 +2861,8 @@ class Engine:
         return None
 
     def _claim(self, item_id, backend_gate=None):
+        from .local_release_control import outbound_blocker
+
         now = self.clock()
         prepared = self.store.one("SELECT payload,payload_hash FROM items WHERE id=?", (item_id,))
         if not prepared:
@@ -2651,6 +2872,8 @@ class Engine:
         for media in json.loads(prepared["payload"])["media"]:
             self.verify_media(media)
         with self.store.connect(write=True) as db:
+            if outbound_blocker(db):
+                return None
             row = db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
             if not row or row["status"] != "not_attempted":
                 return None
@@ -2660,7 +2883,7 @@ class Engine:
             ):
                 raise Conflict("执行项在检查期间发生变化")
             task = db.execute("SELECT * FROM tasks WHERE id=?", (row["task_id"],)).fetchone()
-            from .phone_rounds import submission_blocker
+            from .retired_phone import submission_blocker
 
             reason = submission_blocker(db, task["id"], now)
             if reason:
@@ -2676,6 +2899,9 @@ class Engine:
             if task["phase"] != "ready":
                 return self._skip(item_id, "task_not_started", db)
             policy = self._integrity(db, task, "outbound")
+            native_schedule = json.loads(row["payload"])["action"] in {"schedule_message", "schedule_file"}
+            if reason := dispatch_blocker(policy, task["name"], self.clock(), row["due_at"], native=native_schedule):
+                return self._skip(item_id, reason, db)
             if db.execute("SELECT value FROM meta WHERE key='global_stop'").fetchone()[0] != "0":
                 return self._skip(item_id, "global_stop", db)
             payload = json.loads(row["payload"])
@@ -2822,11 +3048,14 @@ class Engine:
             db.execute("UPDATE quota_reservations SET state='consumed' WHERE item_id=?", (item_id,))
             db.execute(
                 "UPDATE accounts SET next_at=? WHERE id=?",
-                (now + max(account["min_interval"], policy["min_interval"]), account["id"]),
+                (
+                    now + pacing_floor(policy, payload["action"], account["min_interval"]),
+                    account["id"],
+                ),
             )
             db.execute(
                 "UPDATE tasks SET next_at=? WHERE id=?",
-                (now + policy["min_interval"], task["id"]),
+                (now + pacing_floor(policy, payload["action"]), task["id"]),
             )
             Store.audit(
                 db, "attempt.claimed", {"item_id": item_id, "attempt_id": attempt}, task["id"], now
@@ -2867,13 +3096,18 @@ class Engine:
         return True
 
     def run_once(self, task_id=None):
+        from .local_release_control import outbound_blocker
+
+        with self.store.connect() as db:
+            if reason := outbound_blocker(db):
+                return {"processed": [], "waiting": reason}
         if self._queue_pooled_task(task_id):
             return {"processed": [], "queued": True}
         self.recover()
         if task_id:
             self.task(task_id)
         stopped = self.store.one("SELECT value FROM meta WHERE key='global_stop'")["value"] != "0"
-        sql = "SELECT i.id,i.account_id,i.task_id,i.payload,i.due_at,t.policy,t.mode,t.next_at,t.state,t.phase FROM items i JOIN tasks t ON t.id=i.task_id WHERE i.status='not_attempted' AND t.state NOT IN ('cancelled','completed')"
+        sql = "SELECT i.id,i.account_id,i.task_id,i.payload,i.due_at,t.name,t.policy,t.mode,t.next_at,t.state,t.phase FROM items i JOIN tasks t ON t.id=i.task_id WHERE i.status='not_attempted' AND t.state NOT IN ('cancelled','completed')"
         if not getattr(self.adapters.context, "job", None):
             sql += " AND COALESCE(json_extract(t.policy,'$.execution_channel'),'inherit')='inherit'"
             sql += " AND NOT EXISTS(SELECT 1 FROM account_task_channels ch WHERE ch.account_id=i.account_id)"
@@ -2950,6 +3184,8 @@ class Engine:
                 reason = "live_writes_disabled"
             elif now < epoch(policy["starts_at"]) or (not native and row["due_at"] > now):
                 reason = "scheduled_time_pending"
+            elif wait_reason := dispatch_blocker(policy, row["name"] if "name" in row.keys() else "", now, row["due_at"], native=native):
+                reason = wait_reason
             elif policy.get("pacing_scope", "task") == "task" and row["next_at"] > now:
                 reason = "pacing_wait"
             else:
@@ -3166,6 +3402,8 @@ class Engine:
                 )
                 if stopped or current["state"] != "active":
                     result = {"status": "failed_known", "reason": "stopped_before_submission"}
+                elif reason := dispatch_blocker(current["policy"], current["name"], self.clock(), row["due_at"], native=native):
+                    result = {"status": "failed_known", "reason": reason, "submission_started": False}
                 else:
                     try:
                         result = self.call(account, "execute", claim, claim["task_id"])
@@ -3385,7 +3623,7 @@ class Engine:
                 raise Conflict("ExplicitPhoneReceiptReadRequired")
             service = getattr(self.adapters, "phone_social", None)
             if service and self._execution_method(row["task_id"]) == "phone":
-                from .phone_receipt_recovery import resume
+                from .retired_phone import resume
 
                 resume(service, item_id)
         if phone_receipt_lookup:
@@ -3913,6 +4151,12 @@ class Engine:
         account = self.account(account_id)
         if "discover" not in CAPABILITIES[account["platform"]]:
             raise Conflict("该平台请通过候选录入接入")
+        if task["policy"].get("promotion_track") == "realtime":
+            now = self.clock()
+            opening = next_publish_at(now, task["policy"], task["name"])
+            if opening > now:
+                return {"decisions": [], "read_state": "waiting", "reason": "aurax_realtime_discovery_window",
+                        "retry_at": opening, "read_complete": False}
         if account["platform"] == "x" and account["mode"] == "live":
             if task["state"] in {"paused", "cancelled", "completed"}:
                 raise Conflict("任务已暂停或结束")
@@ -3921,6 +4165,8 @@ class Engine:
             return self.search_x_content(
                 account_id,
                 task["policy"]["queries"][0],
+                lookback_hours=AURAX_RULES["tracks"][task["policy"]["promotion_track"]]["lookback_hours"]
+                if task["policy"].get("promotion_track") else 12,
                 max_results=min(100, task["policy"]["max_candidates"]),
             )
         from .health_checks import probe_revision
@@ -4034,6 +4280,11 @@ class Engine:
             }
 
     def run_joins(self, task_id):
+        from .local_release_control import outbound_blocker
+
+        with self.store.connect() as db:
+            if reason := outbound_blocker(db):
+                return {"processed": [], "waiting": reason}
         task = self.task(task_id)
         if self._queue_pooled_task(task_id):
             return {"processed": [], "queued": True}
@@ -4180,6 +4431,10 @@ class Engine:
                 ):
                     self._skip(candidate["id"], "task_not_active", db, candidate=True)
                     continue
+                from .local_release_control import outbound_blocker
+
+                if outbound_blocker(db):
+                    break
                 if (
                     db.execute("SELECT value FROM meta WHERE key='global_stop'").fetchone()[0]
                     != "0"
@@ -4329,7 +4584,7 @@ class Engine:
             return result
         self.recover()
         row = self.store.one(
-            "SELECT i.id,i.account_id,i.task_id,i.payload,i.due_at,t.policy,t.mode,t.next_at,t.state,t.phase "
+            "SELECT i.id,i.account_id,i.task_id,i.payload,i.due_at,t.name,t.policy,t.mode,t.next_at,t.state,t.phase "
             "FROM items i JOIN tasks t ON t.id=i.task_id WHERE i.id=? AND i.status='not_attempted' AND i.attempt_id IS NULL",
             (job["reference_id"],),
         )

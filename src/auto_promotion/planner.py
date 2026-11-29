@@ -8,7 +8,9 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from .core import RISK, Conflict
-from .models import CAPABILITIES, ItemInput, digest, epoch, target_allowed
+from .aurax_hours import candidate_order, next_publish_at, realtime_close
+from .delivery_policy import interaction_delay, pacing_floor
+from .models import CAPABILITIES, INTERACTION_ACTIONS, ItemInput, digest, epoch, target_allowed
 from .quotas import Calendar, event, events, scopes, settings, user_identifier
 
 
@@ -140,7 +142,11 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
     mode = next(iter(modes))
     with engine.store.connect() as db:
         calendar = Calendar(events(db, mode, delivery=True))
-        snapshot = {"execution": settings(db), "pool": pool["limits"]}
+        snapshot = {
+            "execution": settings(db),
+            "pool": pool["limits"],
+            "interaction_counts_removed": True,
+        }
         contacts = {
             r["content_key"]
             for r in db.execute("SELECT content_key FROM content_contacts WHERE mode=?", (mode,))
@@ -161,7 +167,7 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
         for a in accounts
     }
     results = []
-    for opportunity in sorted(opportunities, key=lambda o: (-o["payload"]["value"], o["id"])):
+    for opportunity in sorted(opportunities, key=lambda o: candidate_order(o, policy, now)):
         value = opportunity["payload"]
         rejected, choices = [], []
         content = (value["title"] + " " + value["context"] + " " + value["target"]).casefold()
@@ -192,6 +198,8 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
             epoch(policy["ends_at"]),
             epoch(value["expires_at"]) if value["expires_at"] else float("inf"),
         )
+        if policy.get("promotion_track") == "realtime":
+            end = min(end, realtime_close(now))
         for account in accounts if not common else []:
             profile_record = profiles[account["id"]]
             profile = profile_record["payload"]
@@ -261,7 +269,7 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
                 text=text,
                 title=value["draft_title"],
                 media=value["media"],
-                scheduled_at=iso(next_at[account["id"]]),
+                scheduled_at=iso(next_publish_at(next_at[account["id"]], policy, campaign["name"])),
                 reply_to=value["reply_to"],
                 discord_reply_to=value["discord_reply_to"],
                 tiktok_video_id=value.get("tiktok_video_id", ""),
@@ -287,7 +295,10 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
                 rejected.append(account["label"] + "：" + str(exc))
                 continue
             limits = []
-            for scope, key, quota in limits_by_account[account["id"]]:
+            applicable = (
+                [] if payload["action"] in INTERACTION_ACTIONS else limits_by_account[account["id"]]
+            )
+            for scope, key, quota in applicable:
                 if scope == "task":
                     key = batch_key
                 elif scope == "target":
@@ -300,13 +311,13 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
                         ]
                     )
                 limits.append((scope, key, quota))
-            at = work_time(next_at[account["id"]], profile)
+            at = next_publish_at(work_time(next_at[account["id"]], profile), policy, campaign["name"])
             while at < end:
                 slot = calendar.slot(limits, at, end, mode)
                 if slot is None:
                     at = end
                     break
-                adjusted = work_time(slot, profile)
+                adjusted = next_publish_at(work_time(slot, profile), policy, campaign["name"])
                 if adjusted == slot:
                     at = slot
                     break
@@ -350,7 +361,13 @@ def build_plan(engine, campaign, pool, opportunities, profiles):
         payload["scheduled_at"] = iso(at)
         calendar.add(event(account, task, payload, at, pool_id=pool["id"]))
         assigned[account["id"]] += 1
-        next_at[account["id"]] = at + max(1, account["min_interval"], policy["min_interval"])
+        minimum = pacing_floor(policy, payload["action"], account["min_interval"])
+        interval = (
+            interaction_delay(policy, minimum)
+            if payload["action"] in INTERACTION_ACTIONS
+            else max(1, minimum)
+        )
+        next_at[account["id"]] = at + interval
         results.append(
             {
                 "opportunity_id": opportunity["id"],

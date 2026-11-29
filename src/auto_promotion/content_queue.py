@@ -129,22 +129,36 @@ class ContentQueue:
         ):
             raise Conflict("ContentExistingTaskMustBeUntouchedCampaignDraft")
 
-    def materialize(self, value: ContentBatch, *, _existing_task_id=None):
+    def materialize(self, value: ContentBatch, *, _existing_task_id=None, workflow_handoff=False):
         """Persist the handoff before creating a draft; safe after lost responses."""
+        if workflow_handoff and _existing_task_id is not None:
+            raise Conflict("WorkflowCannotAdoptCampaignDraft")
         identifiers = [a.content_id for a in value.assignments]
         if len(set(identifiers)) != len(identifiers):
             raise Conflict("DuplicateContentAssignment")
         if (
-            value.task.policy.execution_method != "phone"
-            or value.task.policy.execution_channel != "local"
+            value.task.policy.execution_method == "phone"
+            or value.task.policy.dispatch_policy == "phone_queue_v1"
         ):
-            raise Conflict("ContentQueueRequiresLocalPhone")
-        if value.task.policy.dispatch_policy != "phone_queue_v1":
-            raise Conflict("ContentQueueRequiresDurablePolicy")
+            raise Conflict("PhonePromotionMigrated")
         entries, items = [], []
         for a in value.assignments:
             entry = self.get(a.content_id)
             account = self.engine.account(a.account_id)
+            context = entry["context"]
+            if context.get("is_test") is True and account["mode"] != "simulation":
+                raise Conflict("SimulationContentRequiresSimulationAccount")
+            if workflow_handoff and (
+                context.get("source") != "content_workflow_go"
+                or not isinstance(context.get("is_test"), bool)
+            ):
+                raise Conflict("WorkflowContentRequired")
+            if (
+                context.get("source") == "content_workflow_go"
+                and context.get("is_test") is not True
+                and context.get("workflow_account_id") != a.account_id
+            ):
+                raise Conflict("WorkflowAccountMismatch")
             if (
                 account["platform"] != entry["platform"]
                 or a.account_id not in value.task.account_ids
@@ -167,6 +181,15 @@ class ContentQueue:
             if old and old["request_hash"] != fingerprint:
                 raise Conflict("ContentBatchIdempotencyConflict")
             if not old:
+                from .aurax_hours import configured_policy, draft_blocker
+                from .models import epoch
+                from .readiness import REASONS
+
+                timing = (value.task.policy if _existing_task_id else
+                          configured_policy(value.task.policy, value.task.name)).model_dump()
+                for item in items:
+                    if reason := draft_blocker(timing, value.task.name, epoch(item.scheduled_at), self.engine.clock()):
+                        raise Conflict(REASONS[reason])
                 # Reject before reserving content: an invalid adoption must leave no batch behind.
                 if _existing_task_id is not None:
                     original = db.execute(

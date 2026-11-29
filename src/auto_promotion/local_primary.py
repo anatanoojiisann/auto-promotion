@@ -245,11 +245,16 @@ def extend_account(engine, account_id, proof, *, source):
             "SELECT 1 FROM attempts WHERE account_id=? AND finished_at IS NULL", (account_id,)
         ).fetchone():
             raise ValueError("AttemptStillRunning")
-        if db.execute(
-            "SELECT 1 FROM items WHERE account_id=? AND status IN "
-            "('executing','unknown','scheduled')",
-            (account_id,),
-        ).fetchone():
+        from .meta_phone_unknown_ack import closed_phone_history
+
+        unsettled = db.execute(
+            "SELECT id,status FROM items WHERE account_id=? AND status IN "
+            "('executing','unknown','scheduled')", (account_id,)
+        ).fetchall()
+        if any(
+            row["status"] != "unknown" or not closed_phone_history(db, account, row["id"], now)
+            for row in unsettled
+        ):
             raise ValueError("LocalPrimaryOutcomeUnresolved")
         if (
             db.execute(

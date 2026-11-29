@@ -131,6 +131,7 @@ def report_notice(report):
             counts = p["planned_statuses"]
             lines.append(
                 f"{PLATFORMS[p['platform']]}：实际发布 {p['published_success']}，"
+                f"本期已核验且发布时间待补 {p.get('verified_without_publication_time_in_period', 0)}，"
                 f"本期计划 {p['planned_items']}，明确失败 {counts.get('failed_known', 0)}，"
                 f"待人工 {counts.get('manual_attention', 0)}，"
                 f"排程或未知存量 {p['pending_verification']}。"
@@ -141,8 +142,8 @@ def report_notice(report):
             if t["received_replies"] is not None
             else f"反馈：已观察到 {t['observed_replies']} 条回复，覆盖不完整，回复率暂不可确认。"
         )
-        if t["confirmed_without_publication_time"]:
+        if t.get("verified_without_publication_time_in_period"):
             lines.append(
-                f"另有 {t['confirmed_without_publication_time']} 条核验成功但缺少平台发布时间，未计入实际发布。"
+                f"本期另核验了 {t['verified_without_publication_time_in_period']} 条结果，平台发布时间待补。"
             )
     return "\n".join(lines)

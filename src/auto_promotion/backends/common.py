@@ -123,45 +123,12 @@ def automatic_actions(account):
 
 
 def reddit_phone_enabled(account, action):
-    if account.get("platform") != "reddit" or account.get("mode") != "live" or action != "reply":
-        return False
-    try:
-        profile = read_profile("reddit", account["backend_label"])
-    except BackendError:
-        return False
-    binding = profile.get("phone_fleet", {})
-    return bool(
-        profile.get("connection_type") == "phone_fleet"
-        and binding.get("device_id")
-        and binding.get("reddit_comments_enabled") is True
-    )
+    return False
 
 
 def social_phone_actions(account):
-    actions = {
-        "telegram": "send_message",
-        "x": "reply",
-        "instagram": "comment",
-        "facebook": "comment",
-        "tiktok": "comment",
-    }
-    if account.get("mode") != "live" or account.get("platform") not in actions:
-        return []
-    try:
-        profile = read_profile(account["platform"], account["backend_label"])
-    except BackendError:
-        return []
-    binding = profile.get("phone_fleet", {})
-    expected = actions[account["platform"]]
-    return (
-        [expected]
-        if (
-            profile.get("connection_type") == "phone_fleet"
-            and binding.get("device_id")
-            and binding.get("social_actions") == [expected]
-        )
-        else []
-    )
+    """Retired native channel; history never grants browser permission."""
+    return []
 
 
 def automatic_action_allowed(account, action, policy):
@@ -171,7 +138,14 @@ def automatic_action_allowed(account, action, policy):
         account.get("platform") == "x"
         and action == "post"
         and policy.get("allow_owned_x_posts") is True
-        and policy.get("execution_channel") == "cloud"
+        and (
+            policy.get("execution_channel") == "cloud"
+            or (
+                policy.get("execution_channel") == "local"
+                and policy.get("allow_local_owned_x_posts") is True
+                and bool(str(policy.get("execution_channel_source", "")).strip())
+            )
+        )
         and "reply" in allowed
     )
 
@@ -382,7 +356,7 @@ def verify_claim(request):
             ).fetchone()
             if not campaign or campaign[0] in {"paused", "cancelled"}:
                 raise BackendError("ExecutionStopped")
-        from ..phone_rounds import submission_blocker
+        from ..retired_phone import submission_blocker
 
         reason = submission_blocker(db, task["id"], time.time())
         if reason:
@@ -391,6 +365,12 @@ def verify_claim(request):
         now = time.time()
         if not epoch(policy["starts_at"]) <= now < epoch(policy["ends_at"]):
             raise BackendError("ExecutionWindowElapsed")
+        if not join:
+            from ..aurax_hours import dispatch_blocker
+
+            native_schedule = json.loads(row["payload"])["action"] in {"schedule_message", "schedule_file"}
+            if reason := dispatch_blocker(policy, task["name"], now, row["due_at"], native=native_schedule):
+                raise BackendError(reason)
         if join:
             if row["decision"] != "qualified" or row["target"] != payload["target"]:
                 raise BackendError("JoinTargetNotApproved")
@@ -436,6 +416,17 @@ def verify_claim(request):
                     item["target"], profile["identity"]
                 ):
                     raise BackendError("XOwnedTargetRequired")
+                if policy.get("allow_local_owned_x_posts"):
+                    from ..local_primary import configured, valid
+
+                    context = request.get("execution_job") or {}
+                    if (
+                        context.get("channel") != "local"
+                        or not context.get("task_channel")
+                        or not configured(db)
+                        or not valid(db, account["id"])
+                    ):
+                        raise BackendError("LocalPrimaryAccountNotAuthorized")
             if item.get("tiktok_target_evidence"):
                 from ..tiktok_targets import validate_target_evidence
 
@@ -511,6 +502,10 @@ def verify_claim(request):
                 cloud.guard(request.get("execution_job"), attempt_id)
             except CloudUnavailable:
                 raise BackendError("CloudAuthorizationUnavailable") from None
+        # A channel check or media hash can finish on the other side of a window boundary.
+        if not join:
+            if reason := dispatch_blocker(policy, task["name"], time.time(), row["due_at"], native=native_schedule):
+                raise BackendError(reason)
 
 
 def language_evidence(text):

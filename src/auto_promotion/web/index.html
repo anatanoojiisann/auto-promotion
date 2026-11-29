@@ -19,6 +19,8 @@
     <script src="/assets/tiktok.js" defer></script>
     <script src="/assets/tiktok-browser.js" defer></script>
     <script src="/assets/interactions.js" defer></script>
+    <script src="/assets/content-workflow.js" defer></script>
+    <script src="/assets/local-operations.js" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">跳到主要内容</a>
@@ -30,6 +32,13 @@
         ><span>Auto Promotion<small>多平台运营工作台</small></span></a
       >
       <nav aria-label="主导航">
+        <a href="#local" data-nav="local">本机运行</a>
+        <a href="#wake" data-nav="wake">任务唤醒 <span id="local-wake-count"></span></a>
+        <a href="#content-workflow" data-nav="content-workflow"
+          ><svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 5h16v14H4zM8 9h8M8 13h8M8 17h5" /></svg
+          >内容创作</a
+        >
         <a href="#interactions" data-nav="interactions"
           ><svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 12h4l3-8 4 16 3-8h4" /></svg

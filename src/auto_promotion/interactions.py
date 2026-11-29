@@ -2396,6 +2396,16 @@ class Interactions(InteractionSchedule, JointInteractions):
         )
         if candidate["expires_at"] <= self.clock():
             return
+        from .aurax_hours import is_aurax, next_publish_at
+
+        product = candidate.get("primary_product_id") or config.project_id
+        audience = {}
+        if is_aurax(product):
+            audience["promotion_track"] = "realtime" if candidate["priority"] == "P0" else "high_relevance"
+            now = self.clock()
+            opening = next_publish_at(now, audience)
+            if opening > now:
+                return min(opening, candidate["expires_at"])
         if (
             candidate["priority"] not in {"P0", "P1"}
             and candidate["selected_version"] != candidate["version"]
@@ -2474,7 +2484,7 @@ class Interactions(InteractionSchedule, JointInteractions):
                         config.publishing.enqueue_delay_min_seconds,
                         config.publishing.enqueue_delay_max_seconds,
                     )
-                    not_before = max(sampled_at + delay, account["cooldown_until"])
+                    not_before = next_publish_at(max(sampled_at + delay, account["cooldown_until"]), audience)
                 db.execute(
                     "INSERT INTO hf_enqueue_times VALUES(?,?,?,?,?)",
                     (candidate_id, sampled_at, delay, not_before, policy["version"]),
@@ -2568,6 +2578,7 @@ class Interactions(InteractionSchedule, JointInteractions):
                         account_ids=[account["id"]],
                         policy={
                             "project_id": config.project_id,
+                            **audience,
                             "starts_at": iso(min(self.clock(), scheduled_at) - 1),
                             "ends_at": iso(candidate["expires_at"]),
                             "min_interval": max(

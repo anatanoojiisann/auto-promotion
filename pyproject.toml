@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-promotion"
-version = "0.1.1.dev6"
+version = "0.1.1.dev10"
 description = "Local account, task and API control plane for six social platforms"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,7 +30,7 @@ auto-promotion-mcp = "auto_promotion.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-auto_promotion = ["web/*.html", "web/*.css", "web/*.js"]
+auto_promotion = ["aurax_promotion.json", "web/*.html", "web/*.css", "web/*.js", "web/desktop-executor/*", "browser_receipts/data/*.js"]
 
 [tool.ruff]
 target-version = "py311"

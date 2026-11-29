@@ -117,7 +117,7 @@ def account_check(engine, task, account):
     if health_reason in RESTRICTED | VERIFICATION:
         reason = reason or health_reason
     fresh = phone.fresh(account)
-    from .phone_visual_preparation import trusted_ready
+    from .retired_phone import trusted_ready
 
     prepared = bool(task.get("id") and trusted_ready(phone, account["id"], task["id"]))
     reason = reason or (None if fresh or prepared else "PhoneSocialFreshIdentityRequired")

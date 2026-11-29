@@ -2,14 +2,16 @@
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 
 from .delivery_policy import item_deadline
+from .aurax_hours import next_publish_at
 from .models import canonical, digest, epoch
+from .retired_phone import QUEUE_SCHEMA as TEMPORAL_QUEUE_SCHEMA
 from .routing import task_route
-from .temporal_tasks import QUEUE_SCHEMA as TEMPORAL_QUEUE_SCHEMA
 
 _CURRENT_JOB = threading.local()
 
@@ -163,6 +165,10 @@ class JobQueue:
         added = 0
         for task in self.store.rows(sql, params):
             policy = json.loads(task["policy"])
+            from .retired_phone import task_retired
+
+            if task_retired(self.engine, dict(task)):
+                continue
             if task["phase"] == "starting" and policy.get("outbound_after_task_ids"):
                 from .core import Conflict
                 from .task_dependencies import publication_schedule
@@ -220,6 +226,7 @@ class JobQueue:
                     )
                     native = payload["action"] in {"schedule_message", "schedule_file"}
                     due = epoch(policy["starts_at"]) if native else row["due_at"]
+                    due = next_publish_at(due, policy, task["name"], quiet_only=native)
                     expires = item_deadline(policy, row["due_at"], payload["action"])
                     added += self._put(
                         "send", row["id"], task, account, route, row["payload_hash"], due, expires
@@ -275,7 +282,7 @@ class JobQueue:
             return int(db.total_changes != before)
 
     def recover(self):
-        from .phone_local_gate import refresh_waits
+        from .retired_phone import refresh_waits
 
         with self.store.connect(write=True) as db:
             refresh_waits(db, self.clock())
@@ -427,13 +434,21 @@ class JobQueue:
 
     def claim(self, pool, owner, lease_seconds=90, *, reference_id=None):
         from .account_blocks import recover_private_stop
+        from .local_authorization import close_obsolete_requests
+        from .local_release_control import outbound_blocker
 
+        with self.store.connect() as db:
+            if outbound_blocker(db):
+                return None
         for account in self.store.rows("SELECT * FROM accounts WHERE mode='live'"):
             recover_private_stop(self.store, account, now=self.clock())
         self.recover()
         now = self.clock()
         limits = self.engine.execution_settings()
         with self.store.connect(write=True) as db:
+            if outbound_blocker(db):
+                return None
+            close_obsolete_requests(db, now)
             expiry_pending = db.execute(
                 "SELECT 1 FROM meta WHERE key='local_fallback_expiry_requested'"
             ).fetchone()
@@ -460,16 +475,13 @@ class JobQueue:
                 "AND NOT EXISTS(SELECT 1 FROM channel_authorization_requests auth "
                 "WHERE auth.identity_key=json_extract(CASE WHEN j.kind IN ('send','join') THEN j.route ELSE '{}' END,'$.identity') "
                 "AND auth.state IN ('leased','pending') AND auth.until_at>?) "
-                "AND NOT EXISTS(SELECT 1 FROM temporal_task_links tl WHERE tl.task_id=j.task_id AND tl.state<>'enabled') "
-                "AND NOT EXISTS(SELECT 1 FROM phone_visual_preparations p WHERE p.item_id=j.reference_id AND "
-                "(p.phase<>'ready' OR p.expires_at IS NULL OR p.expires_at<=?)) "
                 "AND j.expires_at>? AND (j.kind<>'send' OR t.phase='ready') "
                 "AND NOT EXISTS(SELECT 1 FROM execution_resources r WHERE r.resource=json_extract(CASE WHEN j.kind IN ('send','join') THEN j.route ELSE '{}' END,'$.resource') AND r.expires_at>?) "
                 "AND NOT EXISTS(SELECT 1 FROM account_task_channels ch LEFT JOIN tasks holder ON holder.id=ch.task_id "
                 "WHERE ch.account_id=j.account_id AND ch.until_at>? AND (ch.retry_at>? OR (ch.state='handoff' AND ch.task_id<>j.task_id "
                 "AND holder.state='active' AND unixepoch(json_extract(holder.policy,'$.ends_at'))>?)))"
             )
-            params = [pool] + [now] * 13
+            params = [pool] + [now] * 12
             if reference_id is not None:
                 sql += " AND j.reference_id=?"
                 params.append(reference_id)
@@ -556,9 +568,9 @@ class JobQueue:
                 if blocked:
                     self._wait_for_intent(db, row, blocked, now)
                     continue
-                from .phone_local_gate import blocker
+                from .retired_phone import blocker, submission_blocker
 
-                reason = blocker(db, {**dict(row), "checked_at": now})
+                reason = blocker(db, dict(row)) or submission_blocker(db, row["task_id"], now)
                 if reason:
                     self.engine._skip(row["reference_id"], reason, db)
                     db.execute(
@@ -625,14 +637,20 @@ class JobQueue:
             )
 
     @contextmanager
-    def heartbeat(self, job, remote_renew=None):
+    def heartbeat(self, job, remote_renew=None, *, interval=10):
         stop = threading.Event()
 
         def pulse():
-            while not stop.wait(10):
+            while not stop.wait(interval):
                 try:
                     if (remote_renew and not remote_renew()) or not self.renew(job):
                         return
+                except sqlite3.OperationalError as exc:
+                    # A transient database lock must not permanently stop the
+                    # heartbeat. renew() still refuses an expired or replaced lease.
+                    if self.store.locked(exc):
+                        continue
+                    return
                 except Exception:
                     return
 
@@ -755,6 +773,12 @@ class JobQueue:
                         "SELECT * FROM items WHERE id=?", (job["reference_id"],)
                     ).fetchone()
                     skipped = json.loads(full_item["result"] or "{}").get("skip_reason")
+                    if skipped == "aurax_publish_window_closed":
+                        task = db.execute("SELECT name,policy FROM tasks WHERE id=?", (job["task_id"],)).fetchone()
+                        native = json.loads(full_item["payload"])["action"] in {"schedule_message", "schedule_file"}
+                        delay = max(delay, next_publish_at(now, json.loads(task["policy"]), task["name"], quiet_only=native))
+                    elif skipped in {"aurax_scheduled_outside_window", "aurax_realtime_window_elapsed"}:
+                        delay = max(delay, current["expires_at"])
                     if skipped in {"activity_limit", "delivery_limit"}:
                         from .quotas import check_claim
 
@@ -849,6 +873,8 @@ class JobQueue:
             ),
             "account_channels": self.store.rows(
                 "SELECT account_id,channel,state,until_at,task_id,error,retry_at FROM account_task_channels"
+                + (" WHERE account_id IN (SELECT account_id FROM items WHERE task_id=?)" if task_id else ""),
+                (task_id,) if task_id else ()
             ),
             "cloud_receipts_pending": self.store.one("SELECT COUNT(*) n FROM cloud_receipt_outbox")[
                 "n"

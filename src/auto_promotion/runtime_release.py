@@ -15,7 +15,7 @@ def sources(roots):
         for path in sorted(root.rglob("*")):
             if (
                 path.is_file()
-                and path.suffix in {".py", ".json", ".js"}
+                and path.suffix in {".py", ".json", ".js", ".mjs", ".html", ".css", ".toml"}
                 and "__pycache__" not in path.parts
             ):
                 if path.is_symlink() or not path.resolve().is_relative_to(root):

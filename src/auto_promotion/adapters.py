@@ -126,20 +126,8 @@ class AdapterRegistry:
             self.context.job = previous
 
     def call_phone(self, account, operation, payload):
-        from .backends.phone import PhoneBackend
-        from .routing import route_for
-
-        key = "phone_reddit" if account["platform"] == "reddit" else "phone_social"
-        service = getattr(self, key, None)
-        if (
-            service
-            and route_for(account).transport != "phone"
-            and (key != "phone_social" or not service.shared_account_binding(account))
-        ):
-            service = None
-        return PhoneBackend(service=service, execution_job=getattr(self.context, "job", None)).call(
-            account, operation, payload
-        )
+        from .retired_phone import reject
+        return reject()
 
     def commissioned(self, account):
         return account["mode"] == "simulation" or (
@@ -219,6 +207,13 @@ class AdapterRegistry:
             check=False,
         )
         if completed.returncode:
+            if account["platform"] == "x" and operation == "health" and not legacy:
+                from .backends.common import BackendError
+
+                error = BackendError("XHealthProbeProcessExited")
+                error.execution_step = "backend_process"
+                error.process_exit_code = completed.returncode
+                raise error
             raise RuntimeError("backend_process_failed")
         result = json.loads(completed.stdout)
         if result.get("bridge_error"):

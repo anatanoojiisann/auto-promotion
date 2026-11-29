@@ -67,7 +67,12 @@ def requeue_unsubmitted(browser, item_id, replacement_item_id, authorization):
         task = db.execute("SELECT * FROM tasks WHERE id=?", (new["task_id"],)).fetchone()
         old_task = db.execute("SELECT * FROM tasks WHERE id=?", (old["task_id"],)).fetchone()
         payloads = [json.loads(r["payload"]) for r in (old, new)]
-        frozen = [{k: v for k, v in p.items() if k != "scheduled_at"} for p in payloads]
+        # A replacement has its own schedule and position within its new task;
+        # neither changes the outbound content or its target.
+        frozen = [
+            {k: v for k, v in p.items() if k not in {"scheduled_at", "position"}}
+            for p in payloads
+        ]
         if not (
             new["account_id"] == old["account_id"]
             and new["status"] == "not_attempted"

@@ -1,0 +1,51 @@
+{
+  "project_id": "aurax",
+  "primary_markets": ["US", "CA"],
+  "secondary_markets": ["AU", "NZ"],
+  "market_evidence": "Use a public creator location or an explicitly local community. Record verified markets in the opportunity audience tags as country:US, country:CA, country:AU or country:NZ. Keep an unknown location separate. Language alone does not establish location.",
+  "quiet_hours": {
+    "timezones": ["America/New_York", "America/Los_Angeles"],
+    "start_hour": 1,
+    "end_hour": 9
+  },
+  "window_timezone": "America/New_York",
+  "default_track": "high_relevance",
+  "discovery": {
+    "default_shortlist_size": 15,
+    "priorities": {
+      "P0": "An open request for help, a tool choice, or a new question from the creator.",
+      "P1": "A specific unresolved production, device, workflow, or cost problem to which this account can contribute.",
+      "P2": "A relevant comparison, test, or creator discussion where a concrete observation or suggestion adds something."
+    },
+    "fill": "Select reviewed P0, then P1, then P2 up to the requested total. Deliver the available selection in this run. Continue searching for stronger targets while there is a high-priority shortfall. Preserve the real priority on every fallback.",
+    "expand": "Search in the language of the conversation across creator use cases, tools, symptoms, costs, relevant communities, replies and fresh creator follow-ups. Use new wording and sources when a query repeats the same targets. Deduplicate by native post and discussion. Record unique leads, review decisions and unreadable sources separately.",
+    "handoff": "Use the next permitted time or the individual account's next due time for a scheduled wake. Persist batch, task, reviewed targets and remaining count before ending this run. Started queues keep their own pacing."
+  },
+  "tracks": {
+    "high_relevance": {
+      "windows": [[13, 17]],
+      "preferred_window": [13, 17],
+      "lookback_hours": 72,
+      "search": "Search ahead for a specific creation problem, device, tool comparison, or cost per usable clip. Read the latest replies just before publishing.",
+      "queries": ["animate a photo on iPhone", "image to video worth paying for", "photo to video for a client", "AI video credits per clip", "character consistency between shots", "lip sync timing video", "camera motion reference frame", "vidéo IA cohérence personnage"]
+    },
+    "realtime": {
+      "windows": [[19, 21], [21, 23]],
+      "preferred_window": [21, 23],
+      "lookback_hours": 2,
+      "search": "Search during the evening window. Prefer a recent question or fresh author follow-up. Recheck the conversation before replying. An expired evening item needs a fresh review.",
+      "queries": ["trying to animate a photo", "what app did you use to animate", "which app can animate a photo", "help with image to video", "video character keeps changing", "any tips for lip sync", "which video model handles motion", "comment animer une photo"]
+    }
+  },
+  "platforms": {
+    "x": "Use Latest for new questions and active reply threads.",
+    "instagram": "Review a relevant public post or Reel and its newest creator replies.",
+    "facebook": "Use permitted creator groups or public posts and read the latest discussion.",
+    "tiktok": "Check the source video and newest comments through the account's supported read route.",
+    "reddit": "Review recent questions in relevant subreddits and the community's promotion rules.",
+    "telegram": "Review recent messages and reply threads in accessible creator communities.",
+    "discord": "Review questions and threads in accessible creator or tool-help channels."
+  },
+  "review": "Answer the concrete question in the thread's language. Recheck prior interactions and whether the question has been resolved. Use a product link when the conversation calls for it.",
+  "measurement": ["confirmed_replies", "substantive_followups", "link_requests", "attributable_first_payments"]
+}

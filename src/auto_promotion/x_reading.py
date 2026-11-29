@@ -1,6 +1,7 @@
 """One bounded X discovery page through the registered, guarded reader."""
 
 import math
+import re
 import time
 
 from .models import digest
@@ -90,3 +91,26 @@ def search(engine, account_id, query, *, lookback_hours=12, timeout_seconds=30, 
         now=engine.clock(),
     )
     return value
+
+
+def context(engine, account_id, post_id, *, source_author=None, timeout_seconds=45):
+    """Observe the exact public post and nearby visible thread; never claim completeness."""
+    from .core import Conflict
+
+    if not isinstance(post_id,str) or not re.fullmatch(r"[0-9]{1,25}",post_id) or type(timeout_seconds) is not int or not 1<=timeout_seconds<=120:
+        raise Conflict("InvalidXContextTargetOrBudget")
+    account=engine.account(account_id)
+    if account["platform"]!="x" or account["mode"]!="live":
+        raise Conflict("LiveXReaderRequired")
+    with engine.lanes.acquire(account_id,resource=route_for(account,{}).resource):
+        current=engine.account(account_id)
+        if current.get("disabled") or current.get("outbound_block"):
+            return {"candidates":[],"read_state":"blocked","reason":"AccountDisabledOrBlocked","context_complete":False}
+        result = engine.call(current, "discover", {
+            "high_frequency": True, "read_only": True, "query": "", "context_target": post_id,
+            "context_author": source_author if isinstance(source_author, str) else "",
+            "lower_at": 0, "upper_at": engine.clock(), "cursor": None,
+            "timeout_seconds": timeout_seconds, "read_request_limit": 30,
+        })
+    matches=[p for p in result.get("candidates",[]) if p.get("id")==post_id]
+    return {**result,"context_target":post_id,"target_visible":len(matches)==1,"context_complete":False,"quality_status":"context_review_required","external_interactions":0}

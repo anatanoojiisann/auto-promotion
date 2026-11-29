@@ -91,6 +91,7 @@ RESULT_FIELDS.update(
 )
 RESULT_FIELDS.update(BLOCK_FIELDS)
 RESULT_FIELDS.add("progress_mirror_deferred")
+RESULT_FIELDS.update({"search_diagnostics", "read_failure_step"})
 RESULT_FIELDS.update(
     {
         "coverage_complete",
@@ -103,6 +104,33 @@ RESULT_FIELDS.update(
         "rate_limit_reset_at",
     }
 )
+
+
+def x_search_diagnostics(result, platform, operation):
+    """Pass only bounded, categorical read diagnostics across the bridge."""
+    result = dict(result)
+    diagnostics = result.pop("search_diagnostics", None)
+    step = result.pop("read_failure_step", None)
+    if platform != "x" or operation != "discover":
+        return result
+    if isinstance(diagnostics, dict):
+        safe = {}
+        for key in ("available", "primary_column_present", "loading_visible", "retry_visible",
+                    "empty_message_visible", "error_message_visible"):
+            if type(diagnostics.get(key)) is bool:
+                safe[key] = diagnostics[key]
+        ready = diagnostics.get("document_ready")
+        if isinstance(ready, str) and ready in {"loading", "interactive", "complete"}:
+            safe["document_ready"] = ready
+        count = diagnostics.get("tweet_elements")
+        if type(count) is int and 0 <= count <= 10000:
+            safe["tweet_elements"] = count
+        if safe:
+            result["search_diagnostics"] = safe
+    if isinstance(step, str) and step in {"account_state_check", "home_navigation", "identity_check",
+                                          "search_navigation", "search_results"}:
+        result["read_failure_step"] = step
+    return result
 
 
 def dispatch(request):
@@ -316,8 +344,8 @@ def dispatch(request):
             if not isinstance(code, str) or not code.isidentifier():
                 code = "BackendError"
             if operation == "health":
-                if platform in {"x", "reddit"} and code == "Error":
-                    code = browser_read_failure_reason(exc, code)
+                if platform in {"x", "reddit"} and code in {"Error", "TargetClosedError"}:
+                    code = browser_read_failure_reason(exc, getattr(exc, "browser_diagnostic", code))
                 result = {
                     "healthy": False,
                     "service_ready": False,
@@ -350,6 +378,7 @@ def dispatch(request):
         from .account_blocks import normalize_evidence
 
         normalize_evidence(result, platform)
+        result = x_search_diagnostics(result, platform, operation)
         result = {**RUNTIME, **result}
         if write:
             progress_fields = {

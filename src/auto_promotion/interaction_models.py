@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
-from .models import Model
+from .models import DEFAULT_INTERACTION_INTERVAL_SECONDS, Model
 
 
 class ScanSettings(Model):
@@ -77,8 +77,12 @@ class GenerationSettings(Model):
 
 
 class PublishingSettings(Model):
-    enqueue_delay_min_seconds: int = Field(default=600, ge=0, le=86400)
-    enqueue_delay_max_seconds: int = Field(default=900, ge=0, le=86400)
+    enqueue_delay_min_seconds: int = Field(
+        default=DEFAULT_INTERACTION_INTERVAL_SECONDS[0], ge=0, le=86400
+    )
+    enqueue_delay_max_seconds: int = Field(
+        default=DEFAULT_INTERACTION_INTERVAL_SECONDS[1], ge=0, le=86400
+    )
     request_timeout_seconds: int = Field(default=30, ge=1, le=120)
     min_account_interval_seconds: int | None = Field(default=None, ge=0, le=86400)
     max_per_account_hour: int | None = Field(default=None, ge=1, le=20)

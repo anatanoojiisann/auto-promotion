@@ -55,6 +55,10 @@ def summary(account, now):
             "reason": block["reason"],
             "message": MESSAGES[state],
             "checked_at": account["checked_at"],
+            "block_since": block.get("since"),
+            "block_checked_at": block.get("health_checked_at"),
+            "latest_connection_reason": account["health"].get("reason"),
+            "latest_identity_verified": account["health"].get("identity_verified", False),
             "retry_at": block.get("until"),
             "pacing_until": account.get("next_at", 0),
         }

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Auto Promotion Desktop Executor",
+  "version": "1.0.0",
+  "permissions": [
+    "tabs",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.instagram.com/*",
+        "https://www.facebook.com/*"
+      ],
+      "js": [
+        "profile.js",
+        "executor.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

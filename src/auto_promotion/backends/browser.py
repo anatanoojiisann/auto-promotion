@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from ..execution_diagnostics import exception_details
@@ -26,9 +27,34 @@ from .x_text import EDITOR_TEXT_JS, TWEET_TEXT_JS
 HOME = {"reddit": "https://www.reddit.com", "x": "https://x.com"}
 X_REPLY_TARGET_WAIT_MS = 15000
 X_REPLY_EDITOR_READY_MS = 10000
-X_REPLY_EDITOR_FOCUS_MS = 5000
+X_REPLY_EDITOR_FOCUS_MS = 15000
 X_REPLY_TYPING_TIMEOUT_MS = 30000
+X_REPLY_MEDIA_WAIT_MS = 45000
 X_STATE_PAGE_LIMIT = 32
+
+
+def x_reply_navigation_target(target, source_author):
+    """Resolve only the frozen search alias and frozen author to the same post ID."""
+    parsed = urlparse(target)
+    alias = re.fullmatch(r"/i/web/status/([0-9]+)", parsed.path)
+    author = re.fullmatch(r"@?([A-Za-z0-9_]{1,15})", source_author or "")
+    if (
+        parsed.scheme == "https"
+        and parsed.hostname == "x.com"
+        and not parsed.query
+        and not parsed.fragment
+        and alias
+        and author
+    ):
+        return f"https://x.com/{author[1]}/status/{alias[1]}"
+    return target
+
+
+def verified_x_target_href(href, target):
+    parsed = urlparse(target)
+    return isinstance(href, str) and href.casefold() in {
+        parsed.path.casefold(), (parsed.path + "/history").casefold()
+    }
 
 
 def read_limits(payload):
@@ -67,6 +93,7 @@ class BrowserReadScan:
         self.resources, self.resource_seen = {}, set()
         self.state, self.reason, self.wait = None, None, 0
         self.observed_at = None
+        self.context_target = str(payload.get("context_target") or "")
 
     def primary(self, request):
         parsed = urlparse(request.url)
@@ -80,16 +107,16 @@ class BrowserReadScan:
         }:
             return False
         if request.is_navigation_request():
-            return request.frame == self.page.main_frame and parsed.path in {
+            return request.frame == self.page.main_frame and (parsed.path in {
                 "/",
                 "/home",
                 "/search",
-            }
+            } or bool(self.context_target and re.fullmatch(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/" + re.escape(self.context_target), parsed.path)))
         if request.resource_type not in {"xhr", "fetch"}:
             return False
         parts = parsed.path.rstrip("/").split("/")
         return (
-            "graphql" in parts and parts[-1] in {"SearchTimeline", "SearchTimelineV2"}
+            "graphql" in parts and parts[-1] in ({"SearchTimeline", "SearchTimelineV2", "TweetDetail"} if self.context_target else {"SearchTimeline", "SearchTimelineV2"})
         ) or parsed.path in {
             "/i/api/2/search/adaptive.json",
             "/2/search/adaptive.json",
@@ -205,7 +232,12 @@ class BrowserReadScan:
         code = self.reason or getattr(exc, "safe_code", type(exc).__name__)
         if not self.state:
             self.state = "timeout" if type(exc).__name__ == "TimeoutError" else "unobservable"
-        return self.decorate({"candidates": [], "reason": code, "read_page_complete": False})
+        result = {"candidates": [], "reason": code, "read_page_complete": False}
+        step = getattr(exc, "execution_step", None)
+        if isinstance(step, str) and step in {"account_state_check", "home_navigation", "identity_check",
+                                               "search_navigation", "search_results"}:
+            result["read_failure_step"] = step
+        return self.decorate(result)
 
 
 class XStateError(BackendError):
@@ -394,18 +426,63 @@ def parse_create_tweet(response):
     raise BackendError("XTweetReceiptUnavailable")
 
 
+def dedicated_edge_signin_options():
+    """Keep Playwright's default features and turn off unattended Edge sign-in."""
+    import playwright
+
+    library = Path(playwright.__file__).resolve().parent / "driver" / "package" / "lib"
+    for filename in ("server/chromium/chromiumSwitches.js", "coreBundle.js"):
+        source = library / filename
+        if not source.is_file():
+            continue
+        block = re.search(
+            r"\bdisabledFeatures\s*=\s*\[([^\]]+)\]", source.read_text(encoding="utf-8")
+        )
+        if not block:
+            continue
+        defaults = re.findall(
+            r"""^\s*["']([A-Za-z][A-Za-z0-9_]*)["']\s*,?\s*$""", block[1], re.MULTILINE
+        )
+        if "msForceBrowserSignIn" in defaults:
+            features = (
+                "msImplicitSignin",
+                "msImplicitSignInNetworkRetry",
+                "msEdgeReauthAutoRefreshToken",
+                "msLoadOneAuthInBackground",
+            )
+            return {
+                "ignore_default_args": ["--disable-features=" + ",".join(defaults)],
+                "args": ["--disable-features=" + ",".join(dict.fromkeys((*defaults, *features)))],
+            }
+    raise BackendError("DedicatedEdgeStartupOptionsUnavailable")
+
+
 def launch_context(runtime, root, *, browser_channel="chromium", headless):
     if browser_channel not in {"chromium", "msedge", "chrome"}:
         raise BackendError("UnsupportedBrowserChannel")
     options = {"channel": browser_channel} if browser_channel != "chromium" else {}
     directory = "browser" if browser_channel == "chromium" else "browser-" + browser_channel
-    return runtime.chromium.launch_persistent_context(
-        str(root / directory),
-        headless=headless,
-        locale="en-US",
-        viewport={"width": 1440, "height": 1000},
-        **options,
-    )
+    try:
+        if browser_channel == "msedge":
+            options.update(dedicated_edge_signin_options())
+        return runtime.chromium.launch_persistent_context(
+            str(root / directory),
+            headless=headless,
+            locale="en-US",
+            viewport={"width": 1440, "height": 1000},
+            **options,
+        )
+    except Exception as exc:
+        from ..execution_diagnostics import browser_read_failure_reason
+
+        exc.execution_step = "browser_start"
+        exc.browser_diagnostic = browser_read_failure_reason(
+            exc, getattr(exc, "safe_code", "BrowserLaunchFailed")
+        )
+        exit_code = re.search(r"\bexitCode=(-?\d{1,10})\b", str(exc))
+        if exit_code:
+            exc.process_exit_code = int(exit_code[1])
+        raise
 
 
 def check_response(response):
@@ -442,7 +519,11 @@ def navigate_home(page, platform, *, timeout):
     page.on("response", observe)
     try:
         try:
-            response = page.goto(HOME[platform], wait_until="domcontentloaded", timeout=timeout)
+            response = page.goto(
+                HOME[platform],
+                wait_until="commit" if platform == "x" else "domcontentloaded",
+                timeout=timeout,
+            )
         except Exception as exc:
             code = failure(document_status)
             if code is None:
@@ -574,6 +655,18 @@ def x_editor_text(editor):
     return editor.evaluate(EDITOR_TEXT_JS)
 
 
+def x_reply_media_ready(composer, count, timeout):
+    """Do not submit a reply until every approved image finishes uploading."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    from playwright.sync_api import expect
+
+    try:
+        expect(composer.locator('[data-testid="attachments"] img')).to_have_count(count, timeout=timeout)
+        expect(composer.locator('[data-testid="attachments"] [role="progressbar"]')).to_have_count(0, timeout=timeout)
+    except (AssertionError, PlaywrightTimeoutError):
+        raise BackendError("XReplyMediaNotReady") from None
+
+
 def x_tweet_text(locator):
     return locator.evaluate(TWEET_TEXT_JS)
 
@@ -595,6 +688,29 @@ def reddit_record(tree, identifier):
                 if found:
                     return found
     return None
+
+
+def x_empty_search_diagnostics(page):
+    """Describe an empty search UI without returning page or account content."""
+    try:
+        return page.evaluate(r"""() => {
+            const column = document.querySelector('[data-testid="primaryColumn"]');
+            const visible = (node) => !!node && node.getClientRects().length > 0;
+            const text = (column?.innerText || '').toLowerCase();
+            const buttons = column ? [...column.querySelectorAll('button,[role="button"]')] : [];
+            return {
+                available: true,
+                document_ready: document.readyState,
+                primary_column_present: !!column,
+                tweet_elements: column ? column.querySelectorAll('[data-testid="tweet"]').length : 0,
+                loading_visible: !!column && [...column.querySelectorAll('[role="progressbar"],[data-testid="spinner"]')].some(visible),
+                retry_visible: buttons.some(b => visible(b) && /^(retry|try again|reload|重试|再試行)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim())),
+                empty_message_visible: /no results for|no results found|try searching for something else|没有找到结果|結果はありません/i.test(text),
+                error_message_visible: /something went wrong|please try again|try reloading|出了问题|問題が発生/i.test(text),
+            };
+        }""")
+    except Exception:
+        return {"available": False}
 
 
 class BrowserBackend:
@@ -656,14 +772,14 @@ class BrowserBackend:
         scan = getattr(self, "read_scan", None)
         return scan.remaining(cap) if scan else cap
 
-    def wait_read_results(self, locator):
+    def wait_read_results(self, locator, *, cap=15000):
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-        deadline = time.monotonic() + self.read_timeout() / 1000
+        deadline = time.monotonic() + self.read_timeout(cap) / 1000
         while time.monotonic() < deadline:
             self.check_state()
             try:
-                locator.wait_for(timeout=min(250, self.read_timeout()))
+                locator.wait_for(timeout=min(250, self.read_timeout(cap)))
                 if getattr(self, "read_scan", None):
                     self.read_scan.check()
                 self.check_state()
@@ -699,7 +815,7 @@ class BrowserBackend:
     def navigate_x(self, url):
         response = self.page.goto(
             url,
-            wait_until="domcontentloaded",
+            wait_until="commit",
             **({"timeout": self.read_timeout()} if getattr(self, "read_scan", None) else {}),
         )
         self.check_state()
@@ -909,6 +1025,8 @@ class BrowserBackend:
         read_timeout = (
             45000
             if operation in {"health", "preflight"}
+            or (self.platform == "x" and operation == "discover"
+                and payload.get("high_frequency") is True and payload.get("read_only") is True)
             or (operation == "execute" and payload.get("payload", {}).get("action") == "post")
             else 15000
         )
@@ -1029,7 +1147,10 @@ class BrowserBackend:
         """Observe the visible live results only; never claim complete time coverage."""
         if payload.get("cursor"):
             raise BackendError("BrowserSearchCursorUnavailable")
+        if payload.get("context_target"):
+            return self.hf_context(payload)
         query = payload["query"]
+        self.step("search_navigation")
         self.navigate_x(HOME["x"] + "/search?q=" + quote(query) + "&src=typed_query&f=live")
         parsed = urlparse(self.page.url)
         if (
@@ -1041,60 +1162,127 @@ class BrowserBackend:
         # Search results belong to the primary column. Other visible tweets can
         # appear in side panels and must not be admitted as query matches.
         articles = self.page.locator('[data-testid="primaryColumn"] [data-testid="tweet"]')
-        if not self.wait_read_results(articles.first):
+        self.step("search_results")
+        if not self.wait_read_results(articles.first, cap=45000):
             return {
                 "candidates": [],
                 "next_cursor": None,
                 "coverage_complete": False,
                 "reason": "browser_results_not_observable",
+                "search_diagnostics": x_empty_search_diagnostics(self.page),
             }
-        observed = []
-        for index in range(min(articles.count(), 100)):
-            article = articles.nth(index)
-            links = article.locator('a[href*="/status/"]').filter(has=self.page.locator("time"))
-            if links.count() != 1:
+        observed = {}
+        rounds, stagnant = 0, 0
+        stop_reason = "scroll_limit"
+        for scan_round in range(5):
+            rounds += 1
+            before = len(observed)
+            for index in range(min(articles.count(), 100)):
+                article = articles.nth(index)
+                links = article.locator('a[href*="/status/"]').filter(has=self.page.locator("time"))
+                if links.count() != 1:
+                    continue
+                path = links.first.get_attribute("href") or ""
+                match = re.fullmatch(r"/([A-Za-z0-9_]+)/status/(\d+)(?:/history)?", path)
+                texts = article.get_by_test_id("tweetText")
+                times = links.first.locator("time")
+                if not match or texts.count() != 1 or times.count() != 1:
+                    continue
+                when = times.first.get_attribute("datetime")
+                if not when:
+                    continue
+                try:
+                    at = epoch(when)
+                except ValueError:
+                    continue
+                if not payload["lower_at"] <= at <= payload["upper_at"]:
+                    continue
+                content = texts.first.inner_text()
+                if not content.strip():
+                    continue
+                language, _ = language_evidence(content)
+                observed[match[2]] = {
+                    "id": match[2], "url": HOME["x"] + "/i/web/status/" + match[2],
+                    "text": content, "author_id": "@" + match[1], "source_event_at": at,
+                    "context_status": "missing", "context": "", "language": language,
+                    "query_visible_text": article.inner_text()[:2000],
+                }
+            if len(observed) >= 100:
+                stop_reason = "result_limit"
+                break
+            stagnant = stagnant + 1 if len(observed) == before else 0
+            if stagnant >= 2:
+                stop_reason = "no_new_visible_items"
+                break
+            if scan_round < 4:
+                if getattr(self, "read_scan", None):
+                    self.read_scan.check()
+                self.check_state()
+                self.page.mouse.wheel(0, 1100)
+                self.page.wait_for_timeout(700)
+        self.check_state()
+        if getattr(self, "read_scan", None):
+            self.read_scan.check()
+        return {
+            "candidates": list(observed.values())[:100],
+            "next_cursor": None,
+            "coverage_complete": False,
+            "reason": "browser_window_not_exhaustive",
+            "scan_rounds": rounds,
+            "scan_stop_reason": stop_reason,
+        }
+
+    def hf_context(self, payload):
+        target = str(payload.get("context_target", ""))
+        if not re.fullmatch(r"[0-9]{1,25}", target):
+            raise BackendError("InvalidXContextTarget")
+        url = x_reply_navigation_target(HOME["x"] + "/i/web/status/" + target,
+                                        payload.get("context_author"))
+        self.navigate_x(url)
+        route = re.compile(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/" + target)
+
+        def on_target_route():
+            actual = urlparse(self.page.url)
+            return actual.scheme == "https" and actual.hostname in {"x.com", "www.x.com"} and bool(
+                route.fullmatch(actual.path)
+            )
+
+        if not on_target_route():
+            return {"candidates": [], "reason": "context_target_unobservable", "coverage_complete": False}
+        articles = self.page.locator('[data-testid="primaryColumn"] [data-testid="tweet"]')
+        timestamp = self.page.locator(
+            f'a[href$="/status/{target}"] time, a[href$="/status/{target}/history"] time'
+        )
+        exact_post = articles.filter(has=timestamp).filter(
+            has=self.page.get_by_test_id("tweetText")
+        )
+        if not self.wait_read_results(exact_post.first, cap=45000):
+            return {"candidates": [], "reason": "context_unobservable", "coverage_complete": False}
+        posts = []
+        for index in range(min(articles.count(), 25)):
+            article=articles.nth(index)
+            links=article.locator('a[href*="/status/"]').filter(has=self.page.locator("time"))
+            texts=article.get_by_test_id("tweetText")
+            if links.count()!=1 or texts.count()!=1:
                 continue
-            path = links.first.get_attribute("href") or ""
-            match = re.fullmatch(r"/([A-Za-z0-9_]+)/status/(\d+)", path)
-            texts = article.get_by_test_id("tweetText")
-            times = links.first.locator("time")
-            if not match or texts.count() != 1 or times.count() != 1:
-                continue
-            when = times.first.get_attribute("datetime")
-            if not when:
+            match=re.fullmatch(r"/([A-Za-z0-9_]+)/status/(\d+)(?:/history)?", links.first.get_attribute("href") or "")
+            when=links.first.locator("time").first.get_attribute("datetime")
+            if not match or not when:
                 continue
             try:
                 at = epoch(when)
             except ValueError:
                 continue
-            if not payload["lower_at"] <= at <= payload["upper_at"]:
-                continue
-            content = texts.first.inner_text()
-            if not content.strip():
-                continue
-            language, _ = language_evidence(content)
-            observed.append(
-                {
-                    "id": match[2],
-                    "url": HOME["x"] + "/i/web/status/" + match[2],
-                    "text": content,
-                    "author_id": "@" + match[1],
-                    "source_event_at": at,
-                    "context_status": "missing",
-                    "context": "",
-                    "language": language,
-                    "query_visible_text": article.inner_text()[:2000],
-                }
-            )
+            content=texts.first.inner_text()
+            if content.strip():
+                posts.append({"id":match[2],"url":HOME["x"]+"/i/web/status/"+match[2],"author_id":"@"+match[1],"text":content,"source_event_at":at,"query_visible_text":article.inner_text()[:2000],"context_status":"missing","context":""})
+        matches=[i for i,p in enumerate(posts) if p["id"]==target]
         self.check_state()
-        if getattr(self, "read_scan", None):
-            self.read_scan.check()
-        return {
-            "candidates": observed,
-            "next_cursor": None,
-            "coverage_complete": False,
-            "reason": "browser_window_not_exhaustive",
-        }
+        if len(matches) != 1 or not on_target_route():
+            return {"candidates":[],"reason":"context_target_unobservable","coverage_complete":False}
+        idx=matches[0]
+        return {"candidates": posts[max(0, idx - 3):idx + 5], "reason": "context_review_required",
+                "context_target": target, "coverage_complete": False}
 
     def reddit_execute(self, payload, checkpoint, authorize):
         item = payload["payload"]
@@ -1171,7 +1359,10 @@ class BrowserBackend:
         if not status_id.isdigit():
             raise BackendError("InvalidXTarget")
         articles = self.page.get_by_test_id("tweet")
-        article = articles.filter(has=self.page.locator(f'a[href$="/status/{status_id}"] time'))
+        article = articles.filter(has=self.page.locator(
+            f'a[href$="/status/{status_id}"] time, '
+            f'a[href$="/status/{status_id}/history"] time'
+        ))
         article.first.wait_for(timeout=timeout)
         return visible_one(article)
 
@@ -1278,7 +1469,21 @@ class BrowserBackend:
         }:
             raise BackendError("InvalidXTarget")
         if item["action"] == "reply":
-            article = self.reply_target(item["target"])
+            navigation_target = x_reply_navigation_target(
+                item["target"], item.get("source_author_id", "")
+            )
+            article = self.reply_target(navigation_target)
+            if navigation_target != item["target"]:
+                status_id = urlparse(navigation_target).path.rsplit("/", 1)[-1]
+                anchors = article.locator(
+                    f'a[href$="/status/{status_id}"], a[href$="/status/{status_id}/history"]'
+                ).filter(
+                    has=self.page.locator("time")
+                )
+                if anchors.count() != 1 or not verified_x_target_href(
+                    anchors.first.get_attribute("href"), navigation_target
+                ):
+                    raise BackendError("XTargetAuthorMismatch")
         else:
             self.step("target_navigation")
             self.navigate_x(item["target"])
@@ -1336,7 +1541,7 @@ class BrowserBackend:
                       return [...document.querySelectorAll('[data-testid="tweetTextarea_0"]')]
                         .some(e=>visible(e) && (e.closest('[role="dialog"]') || e.contains(document.activeElement)));
                     }""",
-                    timeout=2500,
+                    timeout=10000,
                 )
             except PlaywrightTimeoutError:
                 pass
@@ -1359,34 +1564,48 @@ class BrowserBackend:
         if action == "reply":
             self.step("reply_editor_select")
             self.check_state()
-        editor.press("Control+A")
-        if action == "reply":
-            self.step("reply_editor_clear")
-            self.check_state()
-        editor.press("Backspace")
-        if action == "reply":
-            self.step("reply_editor_type")
-            self.check_state()
-            editor.press_sequentially(item["text"], timeout=X_REPLY_TYPING_TIMEOUT_MS)
+            draft = x_editor_text(editor)
+            if (draft.strip() and draft != item["text"]) or composer.locator(
+                '[data-testid="attachments"] img, [data-testid="attachments"] video'
+            ).count():
+                raise BackendError("XComposerNotEmpty")
+            if draft != item["text"]:
+                editor.press("Control+A")
+                self.step("reply_editor_clear")
+                self.check_state()
+                editor.press("Backspace")
+                self.step("reply_editor_type")
+                for index, line in enumerate(item["text"].split("\n")):
+                    self.check_state()
+                    if index:
+                        editor.press("Enter")
+                    if line:
+                        editor.press_sequentially(line, timeout=X_REPLY_TYPING_TIMEOUT_MS)
             self.step("reply_editor_validate")
             self.check_state()
+            if x_editor_text(editor) != item["text"]:
+                raise BackendError("ApprovedTextNotRetained")
         else:
+            editor.press("Control+A")
+            editor.press("Backspace")
             editor.press_sequentially(item["text"])
-        if editor.inner_text() != item["text"]:
-            raise BackendError("ApprovedTextNotRetained")
+            if editor.inner_text() != item["text"]:
+                raise BackendError("ApprovedTextNotRetained")
         media_editor = editor.element_handle() if action == "reply" and item["media"] else None
         if item["media"]:
             self.step("attach_media")
             composer.locator('input[type="file"]').set_input_files(
                 [m["path"] for m in item["media"]]
             )
+            if action == "reply":
+                x_reply_media_ready(composer, len(item["media"]), X_REPLY_MEDIA_WAIT_MS)
         self.step("submission_authorization")
         self.check_state()
         if action == "reply":
             # A modal can appear or be replaced while typing. Re-resolve the
             # unique active editor and refuse to submit if its text changed.
-            current_editor, submit_button, _ = x_reply_controls(page)
-            if current_editor.inner_text() != item["text"]:
+            current_editor, submit_button, current_composer = x_reply_controls(page)
+            if x_editor_text(current_editor) != item["text"]:
                 raise BackendError("ApprovedTextNotRetained")
             if item["media"]:
                 current_handle = current_editor.element_handle()
@@ -1396,11 +1615,12 @@ class BrowserBackend:
                     or not media_editor.evaluate("(a,b) => a === b", current_handle)
                 ):
                     raise BackendError("BrowserReplyComposerAmbiguous")
+                x_reply_media_ready(current_composer, len(item["media"]), 2000)
         authorize()
         self.check_state()
         if action == "reply":
-            current_editor, submit_button, _ = x_reply_controls(page)
-            if current_editor.inner_text() != item["text"]:
+            current_editor, submit_button, current_composer = x_reply_controls(page)
+            if x_editor_text(current_editor) != item["text"]:
                 raise BackendError("ApprovedTextNotRetained")
             if item["media"]:
                 current_handle = current_editor.element_handle()
@@ -1410,6 +1630,7 @@ class BrowserBackend:
                     or not media_editor.evaluate("(a,b) => a === b", current_handle)
                 ):
                     raise BackendError("BrowserReplyComposerAmbiguous")
+                x_reply_media_ready(current_composer, len(item["media"]), 2000)
         with page.expect_response(
             lambda r: r.request.method == "POST" and "/CreateTweet" in r.url, timeout=25000
         ) as accepted:

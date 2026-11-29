@@ -9,6 +9,11 @@ from .models import digest, epoch, telegram_target_aliases
 DELIVERY_GRACE_SECONDS = 900
 
 REASONS = {
+    "aurax_scheduled_outside_window": "计划发布时间不在 AuraX 允许的时段内",
+    "aurax_publish_window_closed": "等待 AuraX 对应的北美发布时段",
+    "aurax_realtime_window_elapsed": "当晚的实时互动已过期，需重新核对讨论",
+    "desktop_reply_promotional_script": "桌面回复含套用的自我推介话术，请围绕原帖具体内容重新准备",
+    "desktop_reply_repeated_text": "不同原帖使用了相同的桌面回复，请按各自上下文重新准备",
     "outbound_text_encoding_invalid": "正文或标题存在乱码，已阻止发送；请从原始文案重新准备新任务",
     "tiktok_video_evidence_invalid": "TikTok 视频目标证据已失效或变化，请检查原候选与授权并重新准备新任务",
     "PhoneTelegramAuthoritativeQueueRequired": "手机与 Telegram 只读账号需要使用同一推广库和原账号",
@@ -337,6 +342,18 @@ def task_workflow(task, blockers, item_blockers, now):
         return step("starting", "正在准备发送", "任务已启动，调度器将自动固定清单并继续发送。")
     if pending:
         choice = task.get("channel", {})
+        requests = choice.get("pending_account_coordination", {})
+        pending_accounts = {item.get("account_id") for item in pending}
+        if pending_accounts <= requests.keys():
+            request = min((requests[a] for a in pending_accounts), key=lambda r: r["until_at"])
+            code = request["error"] or "TaskChannelHandoffPending"
+            return step(
+                "waiting_channel_authority",
+                "账号通道请求尚未结清",
+                f"任务 {request['task_id']} 的账号通道请求仍在处理（{code}）。",
+                next_at=request["until_at"],
+                next_at_kind="authorization_expiry",
+            )
         if choice.get("local_authority_expired"):
             return step(
                 "waiting_local_authority",
@@ -391,12 +408,6 @@ def task_workflow(task, blockers, item_blockers, now):
                 next_at=timestamp(scope.get("retry_at")),
                 next_at_kind="service_retry",
             )
-        if task.get("desktop_execution"):
-            return step(
-                "waiting_desktop_executor",
-                "需要在场的桌面执行端",
-                "此任务使用已有浏览器的交互会话；后台队列不接管桌面。请在计划窗口内连接桌面执行端并刷新身份与目标核验。",
-            )
         next_at = max(
             schedule_at,
             max((a.get("pacing_until", 0) for a in task.get("account_checks", [])), default=0),
@@ -405,9 +416,16 @@ def task_workflow(task, blockers, item_blockers, now):
             return step(
                 "waiting_schedule",
                 "等待计划时间",
-                "任务已启动，到达计划时间并满足间隔后执行。",
+                "已入队。到计划时间需由桌面会话领取并核对账号与目标。"
+                if task.get("desktop_execution") else "任务已启动，到达计划时间并满足间隔后执行。",
                 next_at=next_at,
                 next_at_kind="schedule",
+            )
+        if task.get("desktop_execution"):
+            return step(
+                "waiting_desktop_executor",
+                "需要在场的桌面执行端",
+                "计划窗口已开始。桌面会话需领取任务并刷新账号与目标核验。",
             )
         return step(
             "ready",
@@ -456,7 +474,7 @@ def telegram_blocker(db, task, payload, at):
             ):
                 return "PhoneTelegramPriorSubmissionUnresolved"
             if json.loads(prior["payload"]).get("text") == payload.get("text"):
-                from .phone_known_unsent import authorized
+                from .retired_phone import authorized
 
                 if not authorized(db, task, payload, prior["id"]):
                     return "PhoneTelegramOriginalAlreadyAttempted"

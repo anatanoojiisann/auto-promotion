@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..models import digest, epoch
-from .browser import read_limits
+from .browser import read_limits, x_reply_navigation_target
 from .browser_status import STATUS_JS
 from .common import BackendError, language_evidence, observed_timestamp, owned_x_target
 from .x_text import EDITOR_TEXT_JS, TWEET_TEXT_JS
@@ -39,10 +39,49 @@ def launcher_path():
     return Path.home() / ".local/bin/tabbit-cli"
 
 
+def cli_unavailable(diagnostic, exit_code=None):
+    error = BackendError("TabbitConnectionUnavailable")
+    error.execution_step = "browser_connect"
+    error.browser_diagnostic = diagnostic
+    error.process_exit_code = exit_code
+    return error
+
+
 def cli(arguments, instance, *, code=None, timeout_seconds=75):
+    # New Tabbit launchers create a task on the first nodejs request. Preserve
+    # the old create contract with a read-only inventory and a no-op request.
+    # Never attach to an existing task: it may contain an unresolved send.
+    if arguments and arguments[0] == "create":
+        try:
+            task = arguments[arguments.index("--task") + 1]
+        except (ValueError, IndexError):
+            raise BackendError("TabbitInventoryUnavailable") from None
+        started = time.monotonic()
+        inventory = cli(["diagnose"], instance, timeout_seconds=timeout_seconds)
+        tasks = inventory.get("tasks")
+        if not isinstance(tasks, list) or inventory.get("ok") is not True:
+            raise BackendError("TabbitInventoryUnavailable")
+        if any(isinstance(entry, dict) and entry.get("taskName") == task for entry in tasks):
+            return {"task": {"reused": True}}
+        remaining = timeout_seconds - (time.monotonic() - started)
+        if remaining <= 0:
+            raise BackendError("TabbitCheckPending")
+        created = cli(
+            ["nodejs", "--task", task, "--request-id", "init-" + uuid.uuid4().hex,
+             "--timeout-ms", str(max(1, int(remaining * 1000)))],
+            instance, code="return {initialized: true};", timeout_seconds=remaining,
+        )
+        info = created.get("task")
+        if not isinstance(info, dict) or info.get("reused") is not False:
+            return {"task": {"reused": True}}
+        if created.get("status") != "succeeded":
+            raise BackendError("TabbitCheckPending")
+        return {"task": {"reused": False}, "truncated": False}
     launcher = launcher_path()
     if not launcher.is_file():
-        raise BackendError("TabbitLauncherUnavailable")
+        error = BackendError("TabbitLauncherUnavailable")
+        error.execution_step = "browser_connect"
+        raise error
     env = os.environ.copy()
     env["TABBIT_PLAYWRIGHT_INSTANCE"] = instance
     try:
@@ -65,11 +104,22 @@ def cli(arguments, instance, *, code=None, timeout_seconds=75):
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+    except subprocess.TimeoutExpired:
+        raise cli_unavailable("TabbitCliTimeout") from None
+    except PermissionError:
+        raise cli_unavailable("TabbitCliAccessDenied") from None
+    except (OSError, ValueError):
+        raise cli_unavailable("TabbitCliLaunchFailed") from None
+    if result.returncode not in {0, 70, 75}:
+        raise cli_unavailable("TabbitCliExited", result.returncode)
+    try:
         value = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        raise BackendError("TabbitConnectionUnavailable") from None
-    if result.returncode not in {0, 70, 75} or value.get("ok") is False:
-        raise BackendError("TabbitConnectionUnavailable")
+    except ValueError:
+        raise cli_unavailable("TabbitCliInvalidResponse", result.returncode) from None
+    if not isinstance(value, dict):
+        raise cli_unavailable("TabbitCliInvalidResponse", result.returncode)
+    if value.get("ok") is False:
+        raise cli_unavailable("TabbitCliRejected", result.returncode)
     return value
 
 
@@ -250,7 +300,8 @@ async function checkIdentity() {
 }
 async function targetArticle(url) {
   const id = new URL(url).pathname.split("/").pop();
-  const article = page.getByTestId("tweet").filter({has: page.locator(`a[href$="/status/${id}"] time`)});
+  const article = page.getByTestId("tweet").filter({has: page.locator(
+    `a[href$="/status/${id}"] time, a[href$="/status/${id}/history"] time`)});
   await expect(article).toHaveCount(1, {timeout: 15000});
   return article;
 }
@@ -306,10 +357,10 @@ const resourceSeen = new Set();
 function primary(request) {
   const url = new URL(request.url());
   if (url.protocol !== 'https:' || !['x.com','www.x.com','api.x.com','twitter.com','www.twitter.com','api.twitter.com'].includes(url.hostname)) return false;
-  if (request.isNavigationRequest()) return request.frame()===page.mainFrame() && ['/','/home','/search'].includes(url.pathname);
+  if (request.isNavigationRequest()) return request.frame()===page.mainFrame() && (['/','/home','/search'].includes(url.pathname) || (contextTarget && new RegExp('/(?:[A-Za-z0-9_]+/status|i/web/status)/'+contextTarget+'$').test(url.pathname)));
   if (!['xhr','fetch'].includes(request.resourceType())) return false;
   const parts = url.pathname.replace(/\/$/,'').split('/');
-  return (parts.includes('graphql') && ['SearchTimeline','SearchTimelineV2'].includes(parts.at(-1))) ||
+  return (parts.includes('graphql') && (contextTarget?['SearchTimeline','SearchTimelineV2','TweetDetail']:['SearchTimeline','SearchTimelineV2']).includes(parts.at(-1))) ||
     ['/i/api/2/search/adaptive.json','/2/search/adaptive.json','/1.1/search/tweets.json','/i/api/1.1/search/tweets.json'].includes(url.pathname);
 }
 function resourceFailure(request) {
@@ -376,26 +427,46 @@ try {
   await check();
   await page.goto('https://x.com/home',{waitUntil:'domcontentloaded',timeout:remaining(30000)});
   await identity();
-  await page.goto('https://x.com/search?q='+encodeURIComponent(query)+'&src=typed_query&f=live',
+  await page.goto(contextTarget?contextUrl:'https://x.com/search?q='+encodeURIComponent(query)+'&src=typed_query&f=live',
     {waitUntil:'domcontentloaded',timeout:remaining(30000)});
   await check();
   const observedUrl = new URL(page.url());
-  assert(observedUrl.protocol==='https:' && ['x.com','www.x.com'].includes(observedUrl.hostname) && observedUrl.pathname==='/search','TabbitSearchUnavailable');
+  assert(observedUrl.protocol==='https:' && ['x.com','www.x.com'].includes(observedUrl.hostname) && (contextTarget?new RegExp('/(?:[A-Za-z0-9_]+/status|i/web/status)/'+contextTarget+'$').test(observedUrl.pathname):observedUrl.pathname==='/search'),'TabbitSearchUnavailable');
   const articles = page.locator('[data-testid="primaryColumn"] [data-testid="tweet"]');
-  await wait(articles.first());
+  const ready = contextTarget ? articles.filter({has:page.locator(
+    `a[href$="/status/${contextTarget}"] time, a[href$="/status/${contextTarget}/history"] time`
+  )}).filter({has:page.getByTestId('tweetText')}) : articles;
+  await wait(ready.first());
+  const seen = new Map();
+  let rounds=0, stagnant=0, scanStopReason='scroll_limit';
+  for (let round=0; round<5; round++) {
+  await check(); rounds++;
+  const before=seen.size;
   const posts = await page.evaluate(() => [...document.querySelectorAll(
     '[data-testid="primaryColumn"] [data-testid="tweet"]')].slice(0,100).flatMap(article => {
       const links=[...article.querySelectorAll('a[href*="/status/"]')].filter(a=>a.querySelector('time'));
       const texts=article.querySelectorAll('[data-testid="tweetText"]');
       if (links.length!==1 || texts.length!==1) return [];
-      const match=new URL(links[0].href).pathname.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)$/);
+      // Edited posts attach the timestamp to the edit-history URL. Keep the
+      // author and post ID, while refusing unrelated status subpaths.
+      const match=new URL(links[0].href).pathname.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)(?:\/history)?$/);
       const datetime=links[0].querySelector('time')?.getAttribute('datetime');
       const text=texts[0].innerText || '';
       return match && datetime && text.trim() ? [{id:match[2],author_id:'@'+match[1],datetime,text,
         query_visible_text:(article.innerText || '').slice(0,2000)}] : [];
   }));
+  for (const post of posts) seen.set(post.id,post);
+  if (contextTarget) {scanStopReason='context_review_required';break;}
+  if (seen.size>=100) {scanStopReason='result_limit';break;}
+  stagnant=seen.size===before?stagnant+1:0;
+  if (stagnant>=2) {scanStopReason='no_new_visible_items';break;}
+  if (round<4) {await check();await page.mouse.wheel(0,1100);await page.waitForTimeout(remaining(700));}
+  }
   await check();
-  return {...scan,url:page.url(),posts,read_state:'partial',read_page_complete:true,
+  const allPosts=[...seen.values()];
+  const targetIndex=contextTarget?allPosts.findIndex(p=>p.id===contextTarget):-1;
+  const selected=contextTarget?(targetIndex>=0?allPosts.slice(Math.max(0,targetIndex-3),targetIndex+5):[]):allPosts.slice(0,100);
+  return {...scan,url:page.url(),posts:selected,scan_rounds:rounds,scan_stop_reason:scanStopReason,read_state:'partial',read_page_complete:!contextTarget || targetIndex>=0,
     read_observed_at:Date.now()/1000};
 } catch(error) {
   const state=await readOnlyState().catch(()=>null);
@@ -416,6 +487,11 @@ def hf_discover(settings, payload, *, checkpoint=None):
     """Observe public X search results in the authenticated Tabbit tab only."""
     if payload.get("cursor"):
         raise BackendError("TabbitSearchCursorUnavailable")
+    context_target = str(payload.get("context_target") or "")
+    if context_target and not re.fullmatch(r"[0-9]{1,25}", context_target):
+        raise BackendError("InvalidXContextTarget")
+    context_url = x_reply_navigation_target("https://x.com/i/web/status/" + context_target,
+                                            payload.get("context_author")) if context_target else ""
     seconds, request_limit = read_limits(payload)
     deadline = time.monotonic() + seconds
 
@@ -446,6 +522,10 @@ def hf_discover(settings, payload, *, checkpoint=None):
         + json.dumps(expected)
         + "; const query = "
         + json.dumps(payload["query"], ensure_ascii=False)
+        + "; const contextTarget = "
+        + json.dumps(context_target)
+        + "; const contextUrl = "
+        + json.dumps(context_url)
         + "; const scratch = "
         + json.dumps(selected is None)
         + ";\n"
@@ -505,7 +585,7 @@ def hf_discover(settings, payload, *, checkpoint=None):
             and (
                 parsed.scheme != "https"
                 or parsed.hostname not in {"x.com", "www.x.com"}
-                or parsed.path != "/search"
+                or (not re.fullmatch(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/" + re.escape(context_target), parsed.path) if context_target else parsed.path != "/search")
             )
         ):
             raise BackendError("TabbitSearchUnavailable")
@@ -597,11 +677,16 @@ def hf_discover(settings, payload, *, checkpoint=None):
             if trusted
             else "unavailable",
             "next_cursor": None,
+            "scan_rounds": result.get("scan_rounds") if trusted else None,
+            "scan_stop_reason": result.get("scan_stop_reason") if trusted else None,
             "coverage_complete": False,
             "reason": "browser_window_not_exhaustive"
             if result.get("posts")
             else "browser_results_not_observable",
         }
+        if context_target:
+            scan_result["context_target"] = context_target
+            scan_result["reason"] = "context_review_required" if any(p["id"] == context_target for p in observed) else "context_target_unobservable"
         if primary_limited:
             delay = result.get("retry_after_seconds", 900)
             scan_result.update(
@@ -638,6 +723,7 @@ def hf_discover(settings, payload, *, checkpoint=None):
 
 
 PREPARE_JS = r"""
+await page.setViewportSize({width: 1440, height: 1000});
 await page.goto(item.action === "post" ? "https://x.com/compose/post" : item.target, {waitUntil: "commit", timeout:45000});
 await checkIdentity();
 if (item.action === "post") await page.locator('[role="dialog"]:visible')
@@ -674,11 +760,18 @@ if (item.action === "post") {
   }
   assert(await editorText(editor) === item.text, "ApprovedTextNotRetained");
 } else {
-  await editor.click();
-  await editor.press("Control+A");
-  await editor.press("Backspace");
-  await editor.pressSequentially(item.text);
-  await expect(editor).toHaveText(item.text);
+  const draft = await editorText(editor);
+  assert((!draft.trim() || draft === item.text) &&
+    await scope.locator('[data-testid="attachments"] img, [data-testid="attachments"] video').count() === 0, "XComposerNotEmpty");
+  if (draft !== item.text) {
+    await editor.click(); await editor.press("Control+A"); await editor.press("Backspace");
+    const lines = item.text.split(String.fromCharCode(10));
+    for (let i=0;i<lines.length;i++) {
+      if (i) await editor.press("Enter");
+      if (lines[i]) await editor.pressSequentially(lines[i]);
+    }
+  }
+  assert(await editorText(editor) === item.text, "ApprovedTextNotRetained");
 }
 if (item.media.length) await scope.locator('input[type="file"]').setInputFiles(item.media.map(m => m.path));
 if (item.action === "post") {
@@ -691,11 +784,16 @@ return {prepared: true};
 
 SUBMIT_JS = r"""
 await checkIdentity();
-assert(page.url().split("?")[0] === item.target || page.url().includes("/compose/"), "XTargetChanged");
+const targetUrl = new URL(item.target);
+const currentUrl = new URL(page.url());
+const alias = /^\/i\/web\/status\/(\d+)$/.exec(targetUrl.pathname);
+const currentStatus = /^\/(?:[A-Za-z0-9_]+\/status|i\/web\/status)\/(\d+)$/.exec(currentUrl.pathname);
+const aliasResolved = alias && currentUrl.protocol === "https:" && currentUrl.hostname === "x.com" &&
+  currentStatus && currentStatus[1] === alias[1];
+assert(page.url().split("?")[0] === item.target || aliasResolved || page.url().includes("/compose/"), "XTargetChanged");
 if (item.action === "reply") await targetArticle(item.target);
 const {editor, button, scope} = await composerControls();
-if (item.action === "post") assert(await editorText(editor) === item.text, "ApprovedTextNotRetained");
-else await expect(editor).toHaveText(item.text);
+assert(await editorText(editor) === item.text, "ApprovedTextNotRetained");
 if (item.action === "post") {
   await expect(scope.locator('[data-testid="attachments"] img')).toHaveCount(item.media.length);
   await expect(scope.locator('[data-testid="attachments"] [role="progressbar"]')).toHaveCount(0);
@@ -755,7 +853,7 @@ def reply(settings, operation, payload, checkpoint, authorize):
             m.get("mime_type") not in {"image/png", "image/jpeg"} for m in item.get("media", [])
         ):
             raise BackendError("XPostMediaInvalid")
-    elif not re.fullmatch(r"https://x\.com/[A-Za-z0-9_]+/status/[0-9]+", item["target"]):
+    elif not re.fullmatch(r"https://x\.com/(?:[A-Za-z0-9_]+/status|i/web/status)/[0-9]+", item["target"]):
         raise BackendError("InvalidXTarget")
     prior = payload.get("receipt") or payload.get("result") or {}
     if (

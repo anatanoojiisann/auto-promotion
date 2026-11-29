@@ -29,10 +29,11 @@ from .models import (
     AssignmentUpdate,
     CampaignInput,
     CandidateInput,
-    ItemInput,
+    DraftItemInput,
     OpportunityInput,
     PoolInput,
     TaskInput,
+    TaskStateReason,
 )
 from .pools import Pools
 from .statistics import ZONE, Statistics
@@ -42,7 +43,6 @@ from .task_tools import TaskTools
 from .text_integrity import configure_utf8_stdio
 from .tiktok import TikTokInteractionInput, TikTokManager, TikTokReadInput
 from .tiktok_browser import TikTokBrowser, TikTokBrowserConnect
-from .workers import Workers
 
 Platform = Literal["telegram", "reddit", "instagram", "facebook", "x", "discord", "tiktok"]
 
@@ -57,6 +57,8 @@ def client_config(
     phone_rounds=False,
 ):
     """Return a credential-free configuration for stdio MCP clients."""
+    if phone_social_config is not None or phone_reddit_config is not None or phone_rounds:
+        raise ValueError("PhonePromotionMigrated")
     arguments = [
         "-m",
         "auto_promotion.mcp_server",
@@ -92,19 +94,19 @@ def create_server(
     from .runtime_identity import capture_runtime
 
     runtime = capture_runtime("mcp")
+    managed_stdio = engine is None and bool(os.getenv("AP_MANAGED_RELEASE"))
     engine = engine or Engine(
         Store(database_path()),
         AdapterRegistry(workspace_path()),
         live_enabled=os.getenv("AUTO_PROMOTION_LIVE_WRITES") == "1",
     )
-    if phone_social_config is not None:
-        from .phone_social import PhoneSocial
+    engine.local_runtime = runtime
+    if managed_stdio and os.getenv("AP_MANAGED_ISOLATED") != "1":
+        from .local_browser_checks import LocalBrowserChecks
 
-        PhoneSocial(engine, phone_social_config)
-    if phone_reddit_config is not None:
-        from .phone_reddit import PhoneReddit
-
-        PhoneReddit(engine, phone_reddit_config)
+        engine.local_browser_checks = LocalBrowserChecks(engine)
+    if phone_social_config is not None or phone_reddit_config is not None or phone_rounds_enabled:
+        raise ValueError("PhonePromotionMigrated")
     server = FastMCP(
         "Auto Promotion",
         instructions=(
@@ -114,9 +116,17 @@ def create_server(
             "Creating, editing, planning or previewing a task never starts execution. "
             "Tools do not enable live writes or release the global stop. "
             "Account health and tool availability do not prove publication permission."
+            " For a local Instagram task, handle any desktop_identity_check through the "
+            "existing Edge connection. Read the registered profile in the signed-in browser and "
+            "verify the current username and owner-only profile controls. Save that observation "
+            "with meta_browser_observe or include it as identity_observation in meta_browser_begin "
+            "after separately checking the exact target. If start_task returned "
+            "desktop_identity_check_required with started=false, finish verification and continue "
+            "the same explicitly authorized start. Browser verification alone never starts a task."
             " Before preparing TikTok video interactions, call tiktok_check_interaction_input. "
-            "It checks input only and never authorizes sending; external-video work also needs "
-            "a bound desktop provider and independently verifiable results. "
+            "It checks input only and never authorizes sending. Phone tasks use the configured phone "
+            "service and phone-origin evidence; never open a desktop browser as a phone fallback. "
+            "Other integrations keep their own provider and independently verified receipt requirements. "
             "For TikTok ID-only drafts, omit target in set_task_items so the Engine resolves "
             "and freezes account-scoped source evidence; resolved_target is a preview only."
         ),
@@ -130,8 +140,10 @@ def create_server(
     growth = Growth(engine)
     task_tools = TaskTools(engine)
     tiktok = TikTokManager(engine)
+    from .desktop_identity import DesktopIdentity
     from .meta_browser import MetaBrowser
 
+    desktop_identity = DesktopIdentity(engine.store, engine.clock)
     meta_browser = MetaBrowser(engine)
     tiktok_browser = TikTokBrowser(engine)
 
@@ -290,6 +302,18 @@ def create_server(
         return invoke(meta_browser.status)
 
     @server.tool(annotations=local)
+    def acknowledge_skipped_instagram_phone_unknowns(
+        task_id: str, account_id: str, old_item_ids: list[str], source: str
+    ) -> dict:
+        """On explicit user instruction, acknowledge the named, closed phone attempts
+        with unknown outcomes for one frozen Instagram browser task. Preserves outcomes,
+        target deduplication and all submission permissions. Does not start a task.
+        """
+        from .meta_phone_unknown_ack import record_ack
+
+        return invoke(lambda: record_ack(engine, task_id, account_id, old_item_ids, source=source))
+
+    @server.tool(annotations=local)
     def acknowledge_unrelated_x_history(task_id: str, account_id: str, source: str) -> dict:
         """Only on an explicit user instruction: acknowledge unrelated old X unknowns
         for this exact frozen local task and account. Never alter old outcomes, permit
@@ -334,7 +358,9 @@ def create_server(
 
     @server.tool(annotations=local)
     def meta_browser_jobs() -> dict:
-        """Read due Facebook/IG desktop jobs and unknown receipts; never submit."""
+        """Read due desktop jobs and unknown receipts. Before claiming an IG job,
+        handle any desktop_identity_check in the existing Edge profile.
+        """
         return invoke(meta_browser.pending)
 
     @server.tool(annotations=local)
@@ -344,7 +370,12 @@ def create_server(
 
     @server.tool(annotations=local)
     def meta_browser_begin(item_id: str, proof: dict) -> dict:
-        """Claim one due item of an explicitly started task before operating its browser."""
+        """Claim one due item of an explicitly started task before any submission.
+
+        For Instagram on the existing Edge connection, identity_observation may
+        contain the same fresh profile evidence accepted by meta_browser_observe.
+        Target context and all submission checks remain required.
+        """
         return invoke(lambda: meta_browser.begin(item_id, proof))
 
     @server.tool(annotations=local)
@@ -425,6 +456,14 @@ def create_server(
         return invoke(lambda: tiktok_browser.messages.enable(account_id, enabled))
 
     @server.tool(annotations=read)
+    def get_aurax_promotion_policy(platform: Platform | None = None, at: str | None = None) -> dict:
+        """Preview all AuraX search settings and audience-local publishing windows without creating a task."""
+        from .aurax_hours import preview
+        from .models import epoch
+
+        return invoke(lambda: preview(epoch(at) if at is not None else engine.clock(), platform))
+
+    @server.tool(annotations=read)
     def system_status() -> dict:
         """Read MCP/platform readiness and execution switches without contacting platforms."""
         from .queue_store import JobQueue
@@ -448,15 +487,61 @@ def create_server(
         )
 
     @server.tool(annotations=read)
+    def local_release_status(release: str | None = None) -> dict:
+        """Read upgrade and rollback status, or preflight a named local release."""
+        from .local_release_control import preflight, state
+
+        with engine.store.connect() as db:
+            result = {"release": state(db), "loaded_release": os.getenv("AP_MANAGED_RELEASE"), "runtime": runtime}
+            if release is not None:
+                result["preflight"] = preflight(db, engine.store.path, release)
+            return result
+
+    @server.tool(annotations=local)
+    def local_release_request(action: Literal["activate", "rollback"], release: str | None = None) -> dict:
+        """Request activation of a sealed local release or rollback to the previous release."""
+        from .local_release_control import request
+
+        def run():
+            with engine.store.connect(write=True) as db:
+                return request(db, engine.store.path, action, release)
+
+        return invoke(run)
+
+    @server.tool(annotations=read)
     def list_accounts(platform: Platform | None = None) -> dict:
-        """List configured account labels and status; no login credentials are returned."""
-        return invoke(
-            lambda: {
-                "accounts": [
-                    a for a in engine.accounts() if platform is None or a["platform"] == platform
-                ]
+        """List configured accounts and local browser identity evidence without credentials."""
+        def read_accounts():
+            accounts = [a for a in engine.accounts() if platform is None or a["platform"] == platform]
+            for account in accounts:
+                if account["mode"] != "live" or account["platform"] not in {"x", "instagram", "facebook"}:
+                    continue
+                if account.get("execution_backend") == "retired_phone":
+                    continue
+                status = desktop_identity.status(account["id"])
+                if status["paired"] or account.get("execution_backend") == "desktop":
+                    account["local_identity"] = status
+                if account["platform"] == "x" and engine.local_browser_checks:
+                    if browser_check := engine.local_browser_checks.status(account["id"]):
+                        account["local_browser_check"] = browser_check
+            return {"accounts": accounts}
+
+        return invoke(read_accounts)
+
+    @server.tool(annotations=remote_read)
+    def request_local_account_identity(account_id: str) -> dict:
+        """Ask the paired local browser to refresh signed-in identity without starting a task."""
+        def request_identity():
+            account = engine.account(account_id)
+            requested = desktop_identity.request(account_id)
+            return {
+                "account_id": account_id,
+                "account_label": account["label"],
+                "requested": requested is not None,
+                "local_identity": desktop_identity.status(account_id),
             }
-        )
+
+        return invoke(request_identity)
 
     @server.tool(annotations=local)
     def remove_x_local_account_daily_limits() -> dict:
@@ -467,6 +552,16 @@ def create_server(
         from .account_daily_local import enable
 
         return invoke(lambda: enable(engine))
+
+    @server.tool(annotations=local)
+    def remove_facebook_local_account_daily_limit(account_id: str) -> dict:
+        """Remove one Facebook account's local daily cap on explicit instruction.
+
+        Hourly, task, target, platform, global and cloud limits remain in force.
+        """
+        from .account_daily_local import enable_facebook_account
+
+        return invoke(lambda: enable_facebook_account(engine, account_id))
 
     @server.tool(annotations=read)
     def list_account_pools() -> dict:
@@ -495,7 +590,7 @@ def create_server(
 
     @server.tool(annotations=local)
     def import_opportunities(items: list[dict]) -> dict:
-        """Import and deduplicate at most 5000 content records without contacting platforms."""
+        """Import and deduplicate content. Set reviewed AuraX interaction priority to P0, P1 or P2 for planning."""
         if not 1 <= len(items) <= 5000:
             raise ToolError("Import requires 1–5000 records")
         return invoke(
@@ -548,8 +643,13 @@ def create_server(
 
     @server.tool(annotations=remote_read)
     def check_account(account_id: str) -> dict:
-        """Check a registered platform identity and save its health, without publishing."""
+        """Check identity or return a stored outbound block. For a fresh read of an account with an outbound block, use check_account_block."""
         return invoke(engine.check_account, account_id)
+
+    @server.tool(annotations=remote_read)
+    def check_account_block(account_id: str) -> dict:
+        """Recheck the registered session for the current outbound block generation. Records evidence only; the outbound block stays active."""
+        return invoke(engine.check_account_block, account_id)
 
     @server.tool(annotations=remote_read)
     def discord_list_channels(account_id: str) -> dict:
@@ -561,23 +661,9 @@ def create_server(
         """List the most recent task summaries, with a limit from 1 to 100."""
         if not 1 <= limit <= 100:
             raise ToolError("Limit must be between 1 and 100")
-        return invoke(
-            lambda: {
-                "tasks": [
-                    {
-                        **row,
-                        "execution": Workers(engine.store, engine.clock).snapshot(
-                            row["id"], live=row["mode"] == "live"
-                        ),
-                    }
-                    for row in engine.store.rows(
-                        "SELECT id,name,mode,state,phase,created_at,updated_at "
-                        "FROM tasks ORDER BY created_at DESC LIMIT ?",
-                        (limit,),
-                    )
-                ]
-            }
-        )
+        from .task_progress import list_tasks as task_list
+
+        return invoke(lambda: {"tasks": task_list(engine, limit)})
 
     @server.tool(annotations=read)
     def get_task(task_id: str) -> dict:
@@ -618,6 +704,8 @@ def create_server(
     def create_task(name: str, account_ids: list[str], policy: dict) -> dict:
         """Create a draft without execution; preserve the user's explicit channel choice.
 
+        For AuraX, set project_id=aurax and promotion_track to realtime or high_relevance
+        (default). get_aurax_promotion_policy returns the discovery and publishing windows.
         Use policy.execution_channel=cloud/local for an explicit instruction and record
         its reference in execution_channel_source. Never silently leave that instruction
         as inherit or switch channels after an error. Cloud authorization and the actual
@@ -650,6 +738,82 @@ def create_server(
                 max_results=max_results,
             )
         )
+
+    @server.tool(annotations=local)
+    def create_x_discovery_batch(name: str, queries: list[dict], roles: dict,
+                                 promotion_track: Literal["realtime", "high_relevance"] | None = None,
+                                 target_count: int | None = None) -> dict:
+        """Save a research batch. An AuraX track enables ranked selection and its lookback."""
+        from .x_discovery_batches import create
+        return invoke(lambda: create(engine, name, queries, roles, promotion_track=promotion_track, target_count=target_count))
+
+    @server.tool(annotations=local)
+    def create_aurax_x_discovery_batch(official_account_id: str, personal_account_ids: list[str],
+                                      promotion_track: Literal["realtime", "high_relevance"] = "high_relevance",
+                                      target_count: int | None = None) -> dict:
+        """Save a varied AuraX search plan and the requested number of reviewed targets."""
+        from .x_discovery_batches import aurax
+        return invoke(lambda: aurax(engine, official_account_id, personal_account_ids, promotion_track=promotion_track,
+                                    target_count=target_count))
+
+    @server.tool(annotations=local)
+    def extend_aurax_x_discovery_batch(batch_id: str, queries: list[dict]) -> dict:
+        """Append fresh query variants to the same AuraX batch, preserving observations and review history."""
+        from .x_discovery_batches import extend
+        return invoke(lambda: extend(engine, batch_id, queries))
+
+    @server.tool(annotations=local)
+    def close_x_discovery_batch(batch_id: str) -> dict:
+        """Withdraw remaining search work while retaining its evidence. This is a local operation."""
+        from .x_discovery_batches import close
+        return invoke(lambda: close(engine, batch_id))
+
+    @server.tool(annotations=remote_read)
+    def step_x_discovery_batch(batch_id: str, timeout_seconds: int | None = None, query_id: str | None = None) -> dict:
+        """Read one due query. Its state is per query; shortlist gives batch progress. Standard AuraX batches expand when short."""
+        from .x_discovery_batches import step
+        return invoke(lambda: step(engine, batch_id, timeout_seconds=timeout_seconds, query_id=query_id))
+
+    @server.tool(annotations=local)
+    def get_x_discovery_batch(batch_id: str, summary_only: bool = False) -> dict:
+        """Read query coverage, observations, history and the current P0/P1/P2 AuraX shortlist and shortfall."""
+        from .x_discovery_batches import get
+        return invoke(lambda: get(engine, batch_id, summary_only=summary_only))
+
+    @server.tool(annotations=remote_read)
+    def read_x_discovery_context(batch_id: str, post_id: str, account_id: str, timeout_seconds: int = 45) -> dict:
+        """Read the exact post and nearby visible thread without sending or claiming full coverage."""
+        from .x_discovery_batches import read_context
+        return invoke(lambda: read_context(engine,batch_id,post_id,account_id,timeout_seconds=timeout_seconds))
+
+    @server.tool(annotations=local)
+    def review_x_discovery_candidate(batch_id: str, post_id: str, decision: str, note: str,
+                                     context: str = "", context_source: str = "", account_id: str = "",
+                                     priority: Literal["P0", "P1", "P2"] | None = None) -> dict:
+        """Review an exact post; assign P0 to open asks, P1 to concrete needs or P2 to useful related discussions."""
+        from .x_discovery_batches import review
+        return invoke(lambda: review(engine, batch_id, post_id, decision=decision, note=note,
+                                     context=context, context_source=context_source, account_id=account_id, priority=priority))
+
+    @server.tool(annotations=remote_read)
+    def facebook_read(account_id: str, instance: str, query: str = "", target: str = "", group: str = "") -> dict:
+        """Read one Facebook search or exact group post using an enrolled Tabbit session. Never send."""
+        from .facebook_reading import read
+        return invoke(lambda: read(engine, account_id, instance, query=query, target=target, group=group))
+
+    @server.tool(annotations=local)
+    def prepare_desktop_executor(account_id: str) -> dict:
+        """Prepare an executor extension for a registered desktop account; does not install or start it."""
+        from .desktop_executor import DesktopExecutor
+        from pathlib import Path
+
+        def prepare():
+            executor = DesktopExecutor(engine)
+            if any(row["account_id"] == account_id and row["state"] != "revoked" for row in executor.status()):
+                raise Conflict("DesktopExecutorAlreadyEnrolled")
+            directory = Path(engine.store.path).parent / "desktop-executor-extensions" / account_id
+            return executor.enroll(account_id, directory)
+        return invoke(prepare)
 
     @server.tool(annotations=remote_read)
     def discover_candidates(task_id: str, account_id: str) -> dict:
@@ -700,9 +864,9 @@ def create_server(
 
     @server.tool(annotations=local)
     async def set_task_items(task_id: str, items: list[dict]) -> dict:
-        """Save drafts only. TikTok desktop comment/reply may omit target: resolve tiktok_video_id from this task/account candidate evidence; no send permission."""
+        """Save drafts. For interactions omit scheduled_at to draw 30–70 minute gaps, or set explicit times. Set policy.interaction_interval_seconds to override the range. For a human-submitted discussion draft use execution_mode=manual. TikTok desktop comment/reply may omit target when tiktok_video_id has task/account evidence."""
         return await asyncio.to_thread(
-            invoke, lambda: engine.set_items(task_id, [ItemInput(**i) for i in items])
+            invoke, lambda: engine.set_items(task_id, [DraftItemInput(**i) for i in items])
         )
 
     @server.tool(annotations=local)
@@ -733,49 +897,15 @@ def create_server(
     async def prepare_task(
         task_id: str, phone_comment_target: dict[str, str] | None = None
     ) -> dict:
-        """Freeze the manifest. For a single Instagram or Facebook phone comment or X phone reply, optionally verify the original post and draft with target_id, target_author and target_text; never submits."""
+        """Freeze the browser promotion manifest without starting execution."""
+        if phone_comment_target is not None:
+            raise Conflict("PhonePromotionMigrated")
 
         def prepare():
-            if phone_comment_target is None:
-                return engine.prepare(task_id)
-            task = engine.task(task_id)
-            if (
-                task["state"] != "draft"
-                or task["policy"].get("execution_method") != "phone"
-                or len(task["items"]) != 1
-                or set(phone_comment_target) != {"target_id", "target_author", "target_text"}
-            ):
-                raise Conflict("PhoneCommentPreparationScopeMismatch")
-            item = task["items"][0]
-            payload = item["payload"]
-            if (payload["platform"], payload["action"]) not in {
-                ("instagram", "comment"),
-                ("facebook", "comment"),
-                ("x", "reply"),
-            } or item["status"] != "not_attempted":
-                raise Conflict("PhoneCommentPreparationScopeMismatch")
-            service = getattr(engine.adapters, "phone_social", None)
-            if service is None:
-                raise Conflict("PhoneSocialMCPBindingRequired")
             task = engine.prepare(task_id)
-            snapshot = service.prepare(item["id"], phone_comment_target, discard=True)
-            raw = snapshot.get("result") or {}
-            proof = raw.get("social") or {}
-            task["phone_preparation"] = {
-                "execution_id": snapshot.get("id"),
-                "status": snapshot.get("status"),
-                "code": raw.get("code"),
-                "simulated": raw.get("simulated"),
-                **{
-                    k: proof.get(k)
-                    for k in (
-                        "editor_verified",
-                        "discarded",
-                        "receipt_capable",
-                        "submission_started",
-                    )
-                },
-            }
+            checks = meta_browser.task_local_identity_checks(task_id)
+            if checks:
+                task["desktop_identity_checks"] = checks
             return task
 
         return await asyncio.to_thread(invoke, prepare)
@@ -797,10 +927,23 @@ def create_server(
         Automatically load campaign items and freeze the exact manifest. No approval
         phrases are needed. Honor global stops, account cooldowns, quotas and schedules.
         Never call merely because the user asked to draft, analyze, plan or preview.
+
+        For a local IG task, desktop_identity_check_required means it has not
+        started. Check the registered identity in the existing Edge profile,
+        save the observation, then continue this same explicitly requested start.
         """
-        return await asyncio.to_thread(
-            invoke, lambda: engine.start_and_run(task_id, source="codex")
-        )
+        def start():
+            checks = meta_browser.refresh_task_identity(task_id)
+            if checks:
+                return {
+                    "task_id": task_id,
+                    "status": "desktop_identity_check_required",
+                    "started": False,
+                    "desktop_identity_checks": checks,
+                }
+            return engine.start_and_run(task_id, source="codex")
+
+        return await asyncio.to_thread(invoke, start)
 
     @server.tool(annotations=remote_read)
     async def verify_task_item(item_id: str, resume_receipt: bool = False) -> dict:
@@ -820,54 +963,100 @@ def create_server(
         return invoke(engine.reconcile_join, candidate_id)
 
     @server.tool(annotations=local)
-    def pause_task(task_id: str) -> dict:
-        """Pause a local task; platform-accepted schedules require separate reconciliation."""
-        return invoke(engine.change_state, task_id, "paused")
+    def pause_task(task_id: str, reason: TaskStateReason | None = None) -> dict:
+        """Pause a local task and record the reason when known. Reconcile native schedules separately."""
+        return invoke(lambda: engine.change_state(task_id, "paused", source="mcp", reason=reason))
 
-    if phone_rounds_enabled:
-        from .phone_readiness import readiness as phone_settings
-        from .phone_round_readiness import preflight as phone_preflight
-        from .phone_rounds import PhoneRounds
+    @server.tool(annotations=read)
+    def local_operations_status() -> dict:
+        """Read task progress, local notices, desktop executors and discovery goals."""
+        from .local_api import overview
+        return invoke(overview, engine)
 
-        rounds = PhoneRounds(engine)
+    @server.tool(annotations=read)
+    def list_local_wakes() -> dict:
+        """Read native workbench wake-ups and due work without waking a chat."""
+        from .local_wake import LocalWake
 
-        @server.tool(annotations=remote_read)
-        def phone_platform_status(platform: PhonePlatform) -> dict:
-            """Read one phone channel's bindings, Fleet capabilities and stops."""
-            return invoke(lambda: phone_settings(engine, platform=platform))
+        return {"jobs": invoke(LocalWake(engine).list)}
 
-        @server.tool(annotations=local)
-        def create_phone_round(task_ids: list[str], request_key: str) -> dict:
-            """Group one to six distinct frozen phone tasks. Each platform may be selected independently."""
-            return invoke(rounds.create, task_ids, request_key)
+    @server.tool(annotations=local)
+    def schedule_local_wake(action: Literal["review_task", "step_x_discovery"],
+                            target_id: str, due_at: str, query_id: str = "") -> dict:
+        """At a timestamp with timezone, flag a draft for review or continue one existing read-only X search."""
+        from .local_wake import LocalWake, WakeInput
 
-        @server.tool(annotations=read)
-        def get_phone_round(round_id: str) -> dict:
-            """Read original per-platform outcomes, timing and verified receipt counts."""
-            return invoke(rounds.get, round_id)
+        return invoke(lambda: LocalWake(engine).schedule(WakeInput(
+            action=action, target_id=target_id, due_at=due_at, query_id=query_id)))
 
-        @server.tool(annotations=remote_read)
-        def check_phone_round(round_id: str, platform: PhonePlatform | None = None) -> dict:
-            """Check the selected platform or round without starting an interaction."""
-            return invoke(
-                lambda: phone_preflight(
-                    rounds, round_id, platforms={platform} if platform else None
-                )
-            )
+    @server.tool(annotations=local)
+    def update_local_wake(wake_id: str, action: Literal["pause", "resume", "acknowledge"],
+                          due_at: str | None = None) -> dict:
+        """Pause, resume or acknowledge a native workbench wake-up."""
+        from .local_wake import LocalWake, WakeUpdate
 
-        @server.tool(annotations=outbound)
-        def start_phone_round(round_id: str, platform: PhonePlatform | None = None) -> dict:
-            """Only on an explicit instruction, start all selected originals or one specified platform."""
-            return invoke(rounds.start, round_id, platform)
+        return invoke(lambda: LocalWake(engine).update(wake_id, WakeUpdate(action=action, due_at=due_at)))
 
-        @server.tool(annotations=local)
-        def stop_phone_round(round_id: str, platform: PhonePlatform | None = None) -> dict:
-            """Fence future submissions for one platform or the whole round. Keep original uncertain results."""
-            return (
-                invoke(rounds.stop_platform, round_id, platform)
-                if platform
-                else invoke(rounds.stop, round_id)
-            )
+    @server.tool(annotations=local)
+    def save_discovery_goal(batch_id: str, target_count: int = 25, enabled: bool = True) -> dict:
+        """Persist and continue a read-only discovery goal; never starts sending."""
+        from .discovery_service import configure
+        return invoke(configure, engine, batch_id, target_count, enabled)
+
+    @server.tool(annotations=local)
+    def create_promotion_experiment(name: str, project_id: str, campaign_id: str = "",
+                                    product_kind: str = "app", growth_goal_id: str = "") -> dict:
+        """Create a local experiment with product and campaign provenance."""
+        from .promotion_experiments import Experiments, ExperimentInput
+        return invoke(lambda: Experiments(engine).create(ExperimentInput(
+            name=name, project_id=project_id, campaign_id=campaign_id, product_kind=product_kind,
+            growth_goal_id=growth_goal_id)))
+
+    @server.tool(annotations=local)
+    def save_promotion_evidence(evidence: dict) -> dict:
+        """Save versioned source, demand and value evidence against an existing item."""
+        from .promotion_experiments import Experiments, DemandEvidence
+        return invoke(lambda: Experiments(engine).evidence(DemandEvidence(**evidence)))
+
+    @server.tool(annotations=read)
+    def promotion_experiment_report(experiment_id: str) -> dict:
+        """Read unique targets, verified delivery and observed feedback coverage."""
+        from .promotion_experiments import Experiments
+        return invoke(Experiments(engine).report, experiment_id)
+
+    @server.tool(annotations=local)
+    def index_local_history() -> dict:
+        """Link exact event IDs to existing items without changing frozen payloads."""
+        from .promotion_links import backfill
+        return invoke(backfill, engine)
+
+    @server.tool(annotations=local)
+    def prepare_local_recovery(task_id: str, item_ids: list[str], starts_at: str, ends_at: str,
+                               local_ig_window_override_until: str | None = None) -> dict:
+        """Prepare an exact never-submitted local recovery draft; never starts execution.
+
+        Set local_ig_window_override_until only on explicit request to change the time
+        of this AuraX high-relevance Instagram batch. Both coastal quiet hours apply.
+        """
+        from .local_recovery import RecoveryInput, prepare_recovery
+        return invoke(lambda: prepare_recovery(engine, RecoveryInput(
+            task_id=task_id, item_ids=item_ids, starts_at=starts_at, ends_at=ends_at,
+            local_ig_window_override_until=local_ig_window_override_until)))
+
+    @server.tool(annotations=read)
+    def local_delivery_report(project_id: str = "", platform: str = "", account_id: str = "",
+                              campaign_id: str = "", experiment_id: str = "") -> dict:
+        """Read local-only delivery and feedback coverage with product/account filters."""
+        from .local_reporting import report
+        return invoke(report, engine, project_id=project_id, platform=platform, account_id=account_id,
+                      campaign_id=campaign_id, experiment_id=experiment_id)
+
+    @server.tool(annotations=local)
+    def review_promotion_reply(item_id: str, event_id: str, useful_question: bool, evidence: str) -> dict:
+        """Record an evidence-backed review of an already observed reply."""
+        from .promotion_experiments import Experiments, ReplyReview
+        return invoke(lambda: Experiments(engine).review_reply(ReplyReview(
+            item_id=item_id, event_id=event_id, useful_question=useful_question, evidence=evidence)))
 
     return server
 
@@ -908,9 +1097,13 @@ def main():
         os.environ["AP_DB"] = str(args.db.resolve())
     if not args.no_env:
         load_environment(database_path().parent / "cloud-node.env")
-    from .phone_readiness import load_bindings
-
-    social, reddit = load_bindings(args.phone_social_config, args.phone_reddit_config, parser)
+    if (
+        args.phone_rounds
+        or args.phone_social_config is not None
+        or args.phone_reddit_config is not None
+    ):
+        parser.error("手机推广已迁入群控，请使用 phone-promotion-mcp")
+    social = reddit = None
     create_server(
         phone_rounds_enabled=args.phone_rounds,
         phone_social_config=social,

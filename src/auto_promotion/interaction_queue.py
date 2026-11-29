@@ -47,8 +47,12 @@ class InteractionQueue:
         return key
 
     def claim(self, stage, lease_seconds=120):
+        from .local_release_control import outbound_blocker
+
         now, owner = self.clock(), uuid.uuid4().hex
         with self.store.connect(write=True) as db:
+            if outbound_blocker(db):
+                return None
             db.execute(
                 "UPDATE execution_jobs SET state='pending',owner=NULL WHERE kind=? "
                 "AND state='leased' AND lease_until<=?",

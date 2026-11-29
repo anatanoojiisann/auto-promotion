@@ -359,18 +359,8 @@ class PoolScheduler:
 
 
 def run_pool(engine, pool, node_id, *, idle_exit=30, max_jobs=None):
-    if pool == "reddit.phone" and not getattr(engine.adapters, "phone_reddit", None):
-        from .phone_reddit import attach_worker
-
-        attach_worker(engine)
-    if (
-        pool.endswith(".phone")
-        and pool != "reddit.phone"
-        and not getattr(engine.adapters, "phone_social", None)
-    ):
-        from .phone_social import attach_worker as attach_social_worker
-
-        attach_social_worker(engine)
+    if pool.endswith(".phone"):
+        raise ValueError("PhonePromotionMigrated")
     if pool not in POOLS:
         raise ValueError("UnknownExecutionPool")
     queue = JobQueue(engine)

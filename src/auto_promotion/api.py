@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -28,6 +29,7 @@ from .config import database_path, workspace_path
 from .connections import ConnectionInput, ConnectionManager
 from .content_production import ContentProduction, ProductionInput
 from .content_queue import ContentBatch, ContentDraft, ContentQueue, publication_status
+from .content_workflow import ContentWorkflow, WorkflowDraftRequest
 from .core import Conflict, Engine, NotFound
 from .dispatcher import AccountBusy
 from .engagement import Engagement
@@ -54,6 +56,7 @@ from .interactions import Interactions
 from .legacy import inventory
 from .local_authorization import authorize_local_channel
 from .meta_browser import MetaBrowser
+from .desktop_identity import API_PATH as LOCAL_IDENTITY_PATH, DesktopIdentity
 from .models import (
     AccountInput,
     AccountProfile,
@@ -62,14 +65,15 @@ from .models import (
     CampaignInput,
     CandidateInput,
     ContentCollectInput,
+    DraftItemInput,
     ExecutionSettings,
     GenerateDraftsInput,
-    ItemInput,
     ManualOutcome,
     OpportunityImport,
     PlanInput,
     PoolInput,
     TaskInput,
+    TaskStateChangeInput,
     TaskStateInput,
     TelegramReadPolicy,
 )
@@ -151,6 +155,8 @@ def create_app(
     phone_rounds_enabled=False,
     disable_live_writes=False,
 ):
+    if phone_fleet_config is not None or phone_reddit_config is not None or phone_social_config is not None or phone_rounds_enabled:
+        raise ValueError("PhonePromotionMigrated")
     if statistics_only:
         worker, report_worker = False, True
     workspace = registry.workspace if registry is not None else workspace_path()
@@ -171,26 +177,16 @@ def create_app(
     growth = Growth(engine)
     task_tools = TaskTools(engine)
     content_queue = ContentQueue(engine)
+    content_workflow = ContentWorkflow(engine)
+    from .aurax_rounds import LocalRounds
+    from .local_wake import LocalWake
+
+    local_rounds = LocalRounds(engine)
+    wake = LocalWake(engine)
     tiktok = TikTokManager(engine)
     meta_browser = MetaBrowser(engine)
+    desktop_identity = DesktopIdentity(store, engine.clock)
     tiktok_browser = TikTokBrowser(engine)
-    phone_preparations = None
-    if phone_fleet_config is not None:
-        from .phone_fleet import configured
-
-        phone_preparations = configured(engine, phone_fleet_config)
-    phone_reddit = None
-    if phone_reddit_config is not None:
-        from .phone_reddit import PhoneReddit
-
-        phone_reddit = PhoneReddit(engine, phone_reddit_config)
-        registry.phone_reddit = phone_reddit
-    phone_social = None
-    if phone_social_config is not None:
-        from .phone_social import PhoneSocial
-
-        phone_social = PhoneSocial(engine, phone_social_config)
-        registry.phone_social = phone_social
     interactions = Interactions(
         engine,
         worker_available=lambda: (
@@ -217,6 +213,7 @@ def create_app(
     stop = asyncio.Event()
     sender = None
     runtime = capture_runtime("api")
+    engine.local_runtime = runtime
     background_tasks = {}
     background_errors = {}
     background_error_at = {}
@@ -231,24 +228,6 @@ def create_app(
         else pooled_worker
     )
     pool_scheduler = PoolScheduler(engine) if worker and pooled_worker else None
-
-    from .phone_rounds import PhoneRounds
-
-    phone_rounds = PhoneRounds(engine) if phone_rounds_enabled else None
-
-    async def rounds_loop():
-        while not stop.is_set():
-            try:
-                await asyncio.to_thread(phone_rounds.tick)
-                background_success_at["phone_rounds"] = time.time()
-            except Exception as exc:
-                background_errors["phone_rounds"] = type(exc).__name__
-                background_error_at["phone_rounds"] = time.time()
-                background_error_details["phone_rounds"] = exception_details(exc)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=1)
-            except TimeoutError:
-                pass
 
     async def work_loop():
         nonlocal pool_scheduler
@@ -319,15 +298,20 @@ def create_app(
                 sender = stack.enter_context(WorkerRun(store, live_enabled=engine.live_enabled))
                 background_tasks["sender"] = asyncio.create_task(work_loop())
                 jobs.append(background_tasks["sender"])
-                if phone_rounds is not None:
-                    background_tasks["phone_rounds"] = asyncio.create_task(rounds_loop())
-                    jobs.append(background_tasks["phone_rounds"])
+                from .task_progress import monitor as local_monitor
+                from .discovery_service import tick as discovery_tick
                 callbacks = [
                     (interactions.schedule, "hf_schedule"),
+                    (lambda: local_monitor(engine), "local_monitor"),
+                    (lambda: discovery_tick(engine), "local_discovery"),
+                    (wake.tick, "local_wake"),
+                    (local_rounds.tick, "aurax_rounds"),
                     (meta_browser.sync, "meta_browser_sync"),
                 ]
-                if phone_social is not None:
-                    callbacks.append((phone_social.reconcile_receipts_due, "phone_receipts"))
+                if os.getenv("AP_MANAGED_RELEASE") and os.getenv("AP_MANAGED_ISOLATED") != "1":
+                    from .local_browser_checks import LocalBrowserChecks
+
+                    callbacks.append((LocalBrowserChecks(engine).tick, "local_browser_checks"))
                 callbacks.extend(
                     (lambda stage=stage: interactions.run_stage(stage, max_jobs=3), "hf_" + stage)
                     for stage in interactions.stages
@@ -379,48 +363,6 @@ def create_app(
     )
     app.state.engine = engine
 
-    @app.get("/api/phone-readiness")
-    async def phone_readiness(platform: str | None = None):
-        from .phone_protocol import capability_status
-        from .phone_readiness import readiness
-
-        result = await asyncio.to_thread(readiness, engine, platform=platform)
-        sender_job = background_tasks.get("sender")
-        result["sender_running"] = sender_job is not None and not sender_job.done()
-        if phone_preparations is not None and platform is None:
-            try:
-                status = capability_status(
-                    await phone_preparations.client.request("GET", "/capabilities")
-                )
-            except Exception:
-                status = {
-                    "state": "service_unavailable",
-                    "software_ready": False,
-                    "device_ready": False,
-                    "reason": "PhoneFleetReadinessUnavailable",
-                }
-            result["services"].append(status)
-            result["configured"] = True
-            result["state"] = (
-                "software_ready"
-                if all(s["software_ready"] for s in result["services"])
-                else "setup_required"
-            )
-        return result
-
-    if phone_rounds is not None:
-        from .phone_rounds_api import mount as mount_rounds
-
-        mount_rounds(app, phone_rounds)
-    if phone_reddit is not None:
-        from .phone_reddit_api import mount
-
-        mount(app, phone_reddit)
-    if phone_social is not None:
-        from .phone_social_api import mount as mount_social
-
-        mount_social(app, phone_social)
-    app.state.phone_preparations = phone_preparations
     app.state.store = store
     app.state.connections = connections
     app.state.statistics = statistics
@@ -429,17 +371,28 @@ def create_app(
     app.state.tiktok = tiktok
     app.state.interactions = interactions
 
+    from .local_api import install as install_local
+    install_local(app, engine, wake=wake, local_rounds=local_rounds)
+
     @app.middleware("http")
     async def boundary(request: Request, call_next):
         host = request.url.hostname
         if host not in {"127.0.0.1", "localhost", "::1", "testserver"}:
             return JSONResponse({"error": "host_not_allowed"}, status_code=400)
+        # This route has its own per-account observer credential. It cannot use
+        # the workbench session and that credential cannot call other routes.
+        if request.url.path in {LOCAL_IDENTITY_PATH, "/api/meta-browser/local-executor"} and request.method == "POST":
+            if statistics_only:
+                return JSONResponse({"error": "statistics_service_read_only"}, status_code=403)
+            return await call_next(request)
         if request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
             if origin and urlparse(origin).netloc != request.url.netloc:
                 return JSONResponse({"error": "cross_origin_denied"}, status_code=403)
             bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
-            authenticated = hmac.compare_digest(bearer, operator_token) or hmac.compare_digest(
+            operator_authenticated = hmac.compare_digest(bearer, operator_token)
+            request.state.task_control_source = "local_api" if operator_authenticated else "workbench_session"
+            authenticated = operator_authenticated or hmac.compare_digest(
                 request.cookies.get("ap_session", ""), session_token
             )
             bootstrap = request.url.path == "/api/session" and request.method == "POST"
@@ -491,7 +444,10 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path == "/api/connections" or request.url.path.startswith("/api/tiktok/"):
+        if request.url.path in {
+            "/api/connections",
+            "/api/phone-current-accounts/discover",
+        } or request.url.path.startswith("/api/tiktok/"):
             # Pydantic errors can echo the full submitted token or extra sensitive fields.
             return JSONResponse({"error": "连接信息不完整或格式错误，请核对表单"}, status_code=422)
         return await request_validation_exception_handler(request, exc)
@@ -512,24 +468,8 @@ def create_app(
     def interaction_policies():
         return interactions.list()
 
-    @app.post("/api/tasks/{task_id}/items/{item_id}/phone-preparations/{operation}")
-    def phone_prepare(task_id: str, item_id: str, operation: str):
-        if phone_preparations is None:
-            raise Conflict("PhoneFleetDevelopmentDisabled")
-        job_id = phone_preparations.enqueue(task_id, item_id, operation)
-        return phone_preparations.view(job_id)
 
-    @app.get("/api/phone-preparations/{job_id}")
-    def phone_preparation(job_id: str):
-        if phone_preparations is None:
-            raise Conflict("PhoneFleetDevelopmentDisabled")
-        return phone_preparations.view(job_id)
 
-    @app.post("/api/phone-preparations/{job_id}/{action}")
-    async def phone_preparation_control(job_id: str, action: str):
-        if phone_preparations is None:
-            raise Conflict("PhoneFleetDevelopmentDisabled")
-        return await phone_preparations.control(job_id, action)
 
     @app.get("/api/interactions/defaults")
     def interaction_defaults(profile: str = "legacy"):
@@ -598,6 +538,43 @@ def create_app(
     @app.get("/api/meta-browser/status")
     def meta_browser_status():
         return meta_browser.status()
+
+    @app.post("/api/meta-browser/local-executor")
+    async def desktop_executor_exchange(request: Request):
+        from .desktop_executor import DesktopExecutor
+        body = bytearray()
+        try:
+            async for block in request.stream():
+                body.extend(block)
+                if len(body) > 32768:
+                    return JSONResponse({"error": "executor_body_too_large"}, status_code=413)
+            value = json.loads(body)
+            if not isinstance(value, dict):
+                raise ValueError("InvalidExecutorInput")
+            result = await asyncio.to_thread(DesktopExecutor(engine).exchange, request, value)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except PermissionError:
+            return JSONResponse({"error": "executor_authentication_required"}, status_code=401)
+        except (ValueError, Conflict):
+            return JSONResponse({"error": "executor_request_unavailable"}, status_code=409)
+
+    @app.post(LOCAL_IDENTITY_PATH)
+    async def read_local_browser_identity(request: Request):
+        body = bytearray()
+        try:
+            async for block in request.stream():
+                body.extend(block)
+                if len(body) > 4096:
+                    return JSONResponse({"error": "observer_body_too_large"}, status_code=413)
+            value = json.loads(body)
+            if not isinstance(value, dict):
+                raise ValueError
+            result = await asyncio.to_thread(desktop_identity.exchange, request, value)
+        except PermissionError:
+            return JSONResponse({"error": "observer_authentication_required"}, status_code=401)
+        except ValueError:
+            return JSONResponse({"error": "invalid_or_expired_observation"}, status_code=409)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/tasks/{task_id}/acknowledge-unrelated-x-history")
     def acknowledge_unrelated_x_history(task_id: str, value: XHistoryAcknowledgementInput):
@@ -745,6 +722,7 @@ def create_app(
             "execution_mode": "pooled" if pooled_worker else "legacy",
             "statistics_only": statistics_only,
             "runtime": runtime,
+            "managed_release": os.getenv("AP_MANAGED_RELEASE"),
             "background": {
                 "sender": {
                     "enabled": worker,
@@ -810,6 +788,26 @@ def create_app(
     def save_content(value: ContentDraft):
         return content_queue.put(value)
 
+    @app.get("/api/content-workflow/packages")
+    def content_workflow_packages():
+        return content_workflow.packages()
+
+    @app.get("/api/content-workflow/status")
+    def content_workflow_status():
+        return content_workflow.status()
+
+    @app.post("/api/content-workflow/drafts")
+    def content_workflow_draft(value: WorkflowDraftRequest):
+        return content_workflow.prepare(value)
+
+    @app.post("/api/content-workflow/connect")
+    def content_workflow_connect():
+        return content_workflow.connect()
+
+    @app.post("/api/content-workflow/{content_id}/bind")
+    def content_workflow_bind(content_id: str):
+        return content_workflow.bind(content_id)
+
     @app.get("/api/content-queue")
     def list_content(limit: int = Query(100, ge=1, le=500)):
         return content_queue.list(limit)
@@ -852,6 +850,26 @@ def create_app(
     def accounts():
         return engine.accounts()
 
+    @app.get("/api/local-release")
+    def local_release_status(release: str | None = None):
+        from .local_release_control import preflight, state
+
+        with store.connect() as db:
+            result = {"release": state(db), "loaded_release": os.getenv("AP_MANAGED_RELEASE")}
+            if release is not None:
+                result["preflight"] = preflight(db, store.path, release)
+            return result
+
+    @app.post("/api/local-release/{action}")
+    def local_release_request(action: str, value: dict):
+        from .local_release_control import request
+
+        try:
+            with store.connect(write=True) as db:
+                return request(db, store.path, action, value.get("release"))
+        except ValueError as exc:
+            raise Conflict(str(exc)) from None
+
     @app.get("/api/execution/settings")
     def execution_settings():
         return engine.execution_settings()
@@ -860,55 +878,13 @@ def create_app(
     def configure_execution(value: ExecutionSettings):
         return engine.configure_execution(value)
 
-    @app.post("/api/phone/known-unsent-retries")
-    def phone_known_unsent_retry(value: dict):
-        from .phone_known_unsent import register
 
-        return register(
-            engine, value.get("old_item_id"), value.get("new_item_id"), value.get("instruction")
-        )
 
-    @app.post("/api/temporal/worker-heartbeat")
-    def workflow_worker_heartbeat(value: dict):
-        from .workflow_health import heartbeat
 
-        return heartbeat(engine, value)
 
-    @app.get("/api/temporal/worker-health")
-    def workflow_worker_health():
-        from .workflow_health import status
 
-        return status(engine)
 
-    @app.post("/api/temporal/tasks/{task_id}/register")
-    def temporal_register(task_id: str, value: dict):
-        from .temporal_tasks import register
 
-        return register(engine, task_id, value.get("instruction", ""))
-
-    @app.get("/api/temporal/tasks")
-    def temporal_pending():
-        from .temporal_tasks import pending
-
-        return {"data": pending(engine)}
-
-    @app.post("/api/temporal/tasks/{task_id}/admit")
-    def temporal_admit(task_id: str, value: dict):
-        from .temporal_tasks import admit
-
-        return admit(engine, task_id, value.get("manifest_hash"), value.get("workflow_id"))
-
-    @app.post("/api/temporal/tasks/{task_id}/prepare")
-    def temporal_prepare(task_id: str, value: dict):
-        from .phone_visual_preparation import prepare_task
-
-        return prepare_task(engine, task_id, value.get("manifest_hash"), value.get("workflow_id"))
-
-    @app.get("/api/temporal/tasks/{task_id}")
-    def temporal_status(task_id: str):
-        from .temporal_tasks import status
-
-        return status(engine, task_id)
 
     @app.get("/api/accounts/{account_id}/control-status")
     def account_control_status(account_id: str, task_id: str | None = None):
@@ -1250,27 +1226,8 @@ def create_app(
 
     @app.get("/api/tasks")
     def tasks():
-        return [
-            {
-                k: t[k]
-                for k in (
-                    "id",
-                    "name",
-                    "mode",
-                    "state",
-                    "phase",
-                    "created_at",
-                    "summary",
-                    "account_snapshot",
-                    "execution",
-                    "readiness",
-                )
-            }
-            for t in [
-                engine.task(r["id"])
-                for r in store.rows("SELECT id FROM tasks ORDER BY created_at DESC LIMIT 200")
-            ]
-        ]
+        from .task_progress import list_tasks
+        return list_tasks(engine, 200)
 
     @app.post("/api/tasks", status_code=201)
     def create_task(value: TaskInput):
@@ -1316,7 +1273,7 @@ def create_app(
         return engine.start_and_run(task_id, source="client")
 
     @app.put("/api/tasks/{task_id}/items")
-    def items(task_id: str, values: list[ItemInput]):
+    def items(task_id: str, values: list[DraftItemInput]):
         return engine.set_items(task_id, values)
 
     @app.post("/api/tasks/{task_id}/prepare")
@@ -1324,8 +1281,10 @@ def create_app(
         return engine.prepare(task_id)
 
     @app.post("/api/tasks/{task_id}/state")
-    def state(task_id: str, value: TaskStateInput):
-        return engine.change_state(task_id, value.state)
+    def state(task_id: str, value: TaskStateChangeInput, request: Request):
+        return engine.change_state(
+            task_id, value.state, source=request.state.task_control_source, reason=value.reason
+        )
 
     @app.post("/api/tasks/{task_id}/run")
     def run(task_id: str):

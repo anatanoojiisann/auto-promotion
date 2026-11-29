@@ -7,6 +7,15 @@ from .backends.common import profile_path
 from .models import digest
 
 TRANSIENT = {
+    "TargetClosedError",
+    "BrowserContextClosed",
+    "BrowserLocalAccessDenied",
+    "BrowserExecutableUnavailable",
+    "BrowserLaunchFailed",
+    "XHealthProbeProcessExited",
+    "BrowserProfileBusy",
+    "LocalBrowserCheckPending",
+    "TabbitLauncherUnavailable",
     "MetaBrowserRecheckRequired",
     "MetaBrowserDesktopExecutorRequired",
     "MetaBrowserReceiptCheckRequired",

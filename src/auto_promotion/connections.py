@@ -110,8 +110,13 @@ class ConnectionManager:
             in {"browser_channel", "account_id", "reason", "instagram_user_id", "discord_user_id"}
         }
 
-    def _save_job(self, job):
+    def _save_job(self, job, *, starting=False):
         with self.engine.store.connect(write=True) as db:
+            if starting:
+                from .local_release_control import outbound_blocker
+
+                if reason := outbound_blocker(db):
+                    raise Conflict(reason)
             db.execute(
                 "INSERT INTO connection_jobs(id,platform,username,backend_label,stage,created_at,details) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,"
@@ -166,7 +171,7 @@ class ConnectionManager:
                     with self.engine.store.connect(write=True) as db:
                         db.execute("DELETE FROM connection_jobs WHERE id=?", (job_id,))
             job_id = "conn-" + uuid.uuid4().hex[:12]
-            self.jobs[job_id] = {
+            job = {
                 "id": job_id,
                 "platform": value.platform,
                 "username": value.username,
@@ -175,8 +180,9 @@ class ConnectionManager:
                 "created_at": time.time(),
                 **({"browser_channel": value.browser_channel} if value.platform == "x" else {}),
             }
+            self._save_job(job, starting=True)
+            self.jobs[job_id] = job
             cancel = self.cancellations[job_id] = threading.Event()
-            self._save_job(self.jobs[job_id])
         threading.Thread(target=self.run, args=(job_id, value, cancel), daemon=True).start()
         return self.get(job_id)
 

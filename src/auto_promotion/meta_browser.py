@@ -77,6 +77,52 @@ def fresh(observation, now):
     return type(at) in {int, float} and math.isfinite(at) and 0 <= now - at <= MAX_OBSERVATION_AGE
 
 
+def latest_reply_review(proof, target, now):
+    review = proof.get("latest_reply_review")
+    if not isinstance(review, dict) or not fresh(review, now) or now - review["observed_at"] > 180:
+        return None
+    note = review.get("note")
+    if (review.get("target") != target or review.get("safe_to_reply") is not True
+            or review.get("coverage") not in ("no_comments", "latest_replies")
+            or not isinstance(note, str) or not 0 < len(note.strip()) <= 500):
+        return None
+    return {key: review[key] for key in ("target", "safe_to_reply", "coverage", "note", "observed_at")}
+
+
+def identity_matches(connection, observation, now):
+    return (
+        isinstance(observation, dict)
+        and fresh(observation, now)
+        and observation.get("identity_verified") is True
+        and all(
+            observation.get(field) == connection[field]
+            for field in ("identity", "profile_url", "browser")
+        )
+    )
+
+
+def instagram_edge(connection):
+    return (
+        connection["external_id"].startswith("instagram:")
+        and connection["browser"] == "edge"
+        and connection["connector"] == "edge_browser_use"
+    )
+
+
+def desktop_identity_check(connection, now):
+    if not instagram_edge(connection) or identity_matches(
+        connection, connection["observation"], now
+    ):
+        return None
+    return {
+        **{
+            field: connection[field]
+            for field in ("account_id", "identity", "profile_url", "browser", "connector")
+        },
+        "action": "observe_existing_edge_profile",
+    }
+
+
 MODERATION_LABELS = frozenset({"待审核", "Pending approval", "Pending review", "Awaiting approval"})
 
 
@@ -169,16 +215,22 @@ def claim_blocker(db, account, payload, item_id, now):
         "WHERE i.account_id=? AND i.status IN ('unknown','executing','scheduled') AND i.id<>?",
         (account["id"], item_id),
     ).fetchall()
-    from .phone_predispatch_continuation import allowed as phone_predispatch_allowed
-
-    if any(
-        row["id"] not in acknowledged_legacy_items
-        and not verified_pending_moderation(row, account, connection, now)
-        and not phone_predispatch_allowed(db, row["id"], item_id, account["id"], payload, now)
-        for row in unsettled
-    ):
-        return "meta_outcome_unknown"
     key = event_key(account["platform"], payload["target"], payload)
+    from .meta_phone_unknown_ack import closed_phone_history
+
+    for row in unsettled:
+        if row["id"] in acknowledged_legacy_items or verified_pending_moderation(
+            row, account, connection, now
+        ):
+            continue
+        previous_phone = (
+            closed_phone_history(db, account, row["id"], now)
+            if row["status"] == "unknown" else None
+        )
+        if not previous_phone:
+            return "meta_outcome_unknown"
+        if previous_phone["event"] == key:
+            return "meta_duplicate_target"
     previous = db.execute(
         "SELECT item_id FROM meta_browser_contacts WHERE platform=? AND event_key=?",
         (account["platform"], key),
@@ -237,14 +289,7 @@ class MetaBrowser:
 
     def backend(self, account, operation, payload):
         connection = self.connection(account["id"])
-        observation = connection["observation"]
-        verified = (
-            fresh(observation, self.clock())
-            and observation.get("identity") == connection["identity"]
-            and observation.get("profile_url") == connection["profile_url"]
-            and observation.get("browser") == connection["browser"]
-            and observation.get("identity_verified") is True
-        )
+        verified = identity_matches(connection, connection["observation"], self.clock())
         if operation == "health":
             return {
                 "healthy": verified,
@@ -281,11 +326,7 @@ class MetaBrowser:
         """Store a fresh observation from the existing authenticated browser."""
         connection = self.connection(account_id)
         if not (
-            fresh(proof, self.clock())
-            and proof.get("identity") == connection["identity"]
-            and proof.get("profile_url") == connection["profile_url"]
-            and proof.get("browser") == connection["browser"]
-            and proof.get("identity_verified") is True
+            identity_matches(connection, proof, self.clock())
             and isinstance(proof.get("evidence"), str)
             and 0 < len(proof["evidence"]) <= 2000
         ):
@@ -302,18 +343,46 @@ class MetaBrowser:
             )
         }
         with self.store.connect(write=True) as db:
-            db.execute(
-                "UPDATE meta_browser_accounts SET observation=?,updated_at=? WHERE account_id=?",
-                (canonical(safe), self.clock(), account_id),
-            )
-            # A new observation may resolve a previous expired-observation backoff.
-            row = db.execute("SELECT health FROM accounts WHERE id=?", (account_id,)).fetchone()
-            health = json.loads(row[0])
-            health["next_check_at"] = 0
-            db.execute("UPDATE accounts SET health=? WHERE id=?", (canonical(health), account_id))
+            self.save_identity_observation(db, account_id, safe)
         return self.engine.check_account(account_id, force=True)
 
+    def save_identity_observation(self, db, account_id, proof):
+        """Store validated evidence without overwriting a newer valid observation."""
+        from .desktop_identity import DesktopIdentity
+
+        observer = DesktopIdentity(self.store, self.clock)
+        connection = observer.connection(db, account_id)
+        pairing = observer.pairing(account_id, connection)
+        if pairing and observer.state(db, account_id, pairing).get("failed_observed_at", 0) >= proof["observed_at"]:
+            raise ValueError("BrowserIdentityObservationChanged")
+        row = db.execute(
+            "SELECT identity,profile_url,browser,observation FROM meta_browser_accounts WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
+        now = self.clock()
+        if (
+            row is None
+            or any(proof[key] != row[key] for key in ("identity", "profile_url", "browser"))
+            or not fresh(proof, now)
+        ):
+            raise ValueError("BrowserIdentityObservationChanged")
+        previous = json.loads(row["observation"])
+        if fresh(previous, now) and previous["observed_at"] >= proof["observed_at"]:
+            return
+        db.execute(
+            "UPDATE meta_browser_accounts SET observation=?,updated_at=? WHERE account_id=?",
+            (canonical(proof), now, account_id),
+        )
+        # Wake the normal health check after a successful read.
+        row = db.execute("SELECT health FROM accounts WHERE id=?", (account_id,)).fetchone()
+        health = json.loads(row[0])
+        health["next_check_at"] = 0
+        db.execute("UPDATE accounts SET health=? WHERE id=?", (canonical(health), account_id))
+
     def status(self):
+        from .desktop_identity import DesktopIdentity
+
+        observer = DesktopIdentity(self.store, self.clock)
         self.sync()
         now = self.clock()
         connections = []
@@ -336,10 +405,10 @@ class MetaBrowser:
                     "profile_url": c["profile_url"],
                     "connector": c["connector"],
                     "browser": c["browser"],
-                    "identity_observation_fresh": (
-                        fresh(c["observation"], now)
-                        and c["observation"].get("identity_verified") is True
-                    ),
+                    "identity_observation_fresh": identity_matches(c, c["observation"], now),
+                    "local_identity": observer.status(c["account_id"]),
+                    "identity_observed_at": c["observation"].get("observed_at"),
+                    "desktop_identity_check": desktop_identity_check(c, now),
                     "blocked_reason": c["observation"].get("blocked_reason"),
                     "sources": self.store.rows(
                         "SELECT task_id,path,state,updated_at FROM meta_browser_sources WHERE account_id=?",
@@ -358,8 +427,76 @@ class MetaBrowser:
             "cloud_catalog_pending": self.release_pending(),
         }
 
+    def task_edge_identity_checks(self, task_id):
+        """Identify pending account checks before starting a local Instagram draft."""
+        rows = self.store.rows(
+            "SELECT b.account_id FROM tasks t JOIN json_each(t.account_ids) ids "
+            "JOIN meta_browser_accounts b ON b.account_id=ids.value "
+            "JOIN accounts a ON a.id=b.account_id "
+            "WHERE t.id=? AND t.mode='live' AND t.state IN ('draft','paused') "
+            "AND a.platform='instagram' AND a.mode='live' AND a.disabled=0 "
+            "AND json_extract(t.policy,'$.execution_channel')='local' "
+            "AND COALESCE(json_extract(t.policy,'$.execution_method'),'inherit') IN ('browser','inherit') "
+            "AND COALESCE(json_extract(t.policy,'$.dispatch_policy'),'legacy')<>'phone_queue_v1' "
+            "AND NOT EXISTS (SELECT 1 FROM meta_browser_sources s WHERE s.task_id=t.id) "
+            "AND EXISTS (SELECT 1 FROM items i WHERE i.task_id=t.id AND i.account_id=a.id "
+            "AND i.status='not_attempted' AND i.attempt_id IS NULL "
+            "AND json_extract(i.payload,'$.action') IN ('comment','reply') "
+            "AND COALESCE(json_extract(i.payload,'$.execution_mode'),'automatic')='automatic')",
+            (task_id,),
+        )
+        now = self.clock()
+        checks = (desktop_identity_check(self.connection(row["account_id"]), now) for row in rows)
+        return [check for check in checks if check is not None]
+
+    def task_local_identity_checks(self, task_id):
+        from .desktop_identity import DesktopIdentity
+
+        observer = DesktopIdentity(self.store, self.clock)
+        checks = {c["account_id"]: c for c in self.task_edge_identity_checks(task_id)}
+        accounts = self.store.rows(
+            "SELECT DISTINCT b.account_id FROM tasks t JOIN items i ON i.task_id=t.id "
+            "JOIN meta_browser_accounts b ON b.account_id=i.account_id "
+            "JOIN accounts a ON a.id=b.account_id "
+            "WHERE t.id=? AND t.mode='live' AND t.state IN ('draft','paused') "
+            "AND a.mode='live' AND a.disabled=0 "
+            "AND json_extract(t.policy,'$.execution_channel')='local' "
+            "AND COALESCE(json_extract(t.policy,'$.execution_method'),'inherit') IN ('browser','inherit') "
+            "AND COALESCE(json_extract(t.policy,'$.dispatch_policy'),'legacy')<>'phone_queue_v1' "
+            "AND i.status='not_attempted' AND i.attempt_id IS NULL "
+            "AND json_extract(i.payload,'$.action') IN ('comment','reply') "
+            "AND COALESCE(json_extract(i.payload,'$.execution_mode'),'automatic')='automatic' "
+            "AND NOT EXISTS (SELECT 1 FROM meta_browser_sources s WHERE s.task_id=t.id)",
+            (task_id,),
+        )
+        for row in accounts:
+            aid = row["account_id"]
+            status = observer.status(aid)
+            connection = self.connection(aid)
+            if status["paired"] and not identity_matches(connection, connection["observation"], self.clock()):
+                checks[aid] = {
+                    **{k: connection[k] for k in ("account_id", "identity", "profile_url", "browser", "connector")},
+                    "action": "observe_existing_browser_profile",
+                    "local_identity": status,
+                }
+        return list(checks.values())
+
+    def refresh_task_identity(self, task_id):
+        from .desktop_identity import DesktopIdentity
+
+        checks = self.task_local_identity_checks(task_id)
+        if any(c.get("local_identity", {}).get("paired") for c in checks):
+            DesktopIdentity(self.store, self.clock).wait_for_requests(
+                [c["account_id"] for c in checks if c.get("local_identity", {}).get("paired")]
+            )
+            checks = self.task_local_identity_checks(task_id)
+        return checks
+
     def pending(self):
         """Schedule, expire and inspect work; never claim or submit an item."""
+        from .local_authorization import pending_account_request
+        from .task_channels import safe_channel_code
+
         self.sync()
         queue = JobQueue(self.engine)
         queue.sync()
@@ -381,13 +518,21 @@ class MetaBrowser:
             account = self.engine.account(job["account_id"])
             with self.store.connect() as db:
                 job["blocker"] = claim_blocker(db, account, job["payload"], job["item_id"], now)
+                request = pending_account_request(db, route_for(account).identity, now)
+            if request and not job["blocker"]:
+                job["blocker"] = "TaskChannelHandoffPending"
+                if request["error"]:
+                    request["error"] = safe_channel_code(request["error"])
+                job["channel_request"] = request
             job["due"] = job["available_at"] <= now < job["expires_at"]
             if self.release_pending():
                 job["blocker"] = "meta_cloud_catalog_pending"
+            connection = self.connection(job["account_id"])
             job["connection"] = {
-                k: self.connection(job["account_id"])[k]
-                for k in ("identity", "profile_url", "connector", "browser")
+                k: connection[k] for k in ("identity", "profile_url", "connector", "browser")
             }
+            if job["due"]:
+                job["desktop_identity_check"] = desktop_identity_check(connection, now)
         unresolved = self.store.rows(
             "SELECT i.id item_id,i.task_id,i.account_id,i.status,i.external_reference,i.result,i.payload "
             "FROM items i JOIN meta_browser_accounts a ON a.account_id=i.account_id "
@@ -469,12 +614,22 @@ class MetaBrowser:
             and 0 < len(proof["evidence"]) <= 4000
         ):
             raise Conflict("提交前需要当前身份、原帖上下文、回复权限及无重复的核验依据")
-        health = self.backend(account, "health", {})
-        if not health["healthy"]:
-            raise Conflict("请先在原浏览器核验身份并登记新观察")
         task = self.engine.task(item["task_id"])
         if task["policy"].get("execution_channel") != "local":
             raise Conflict("现有桌面浏览器任务需要明确使用本机通道")
+        review = None
+        if task["policy"].get("local_ig_window_override_until"):
+            review = latest_reply_review(proof, payload["target"], self.clock())
+            if review is None:
+                raise Conflict("InstagramLatestReplyReviewRequired")
+        identity_observation = proof.get("identity_observation")
+        if instagram_edge(connection) and identity_observation is not None:
+            try:
+                self.observe(account["id"], identity_observation)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
+        if not self.backend(account, "health", {})["healthy"]:
+            raise Conflict("请先在原浏览器核验身份并登记新观察")
         if not self.engine.live_enabled or not self.engine.adapters.commissioned(account):
             raise Conflict("当前真实互动执行开关未允许该平台")
         queue = JobQueue(self.engine)
@@ -536,6 +691,8 @@ class MetaBrowser:
                     )
                 }
                 safe_proof.update(self.extra_proof(payload, proof))
+                if review:
+                    safe_proof["latest_reply_review"] = review
                 db.execute(
                     "INSERT INTO meta_browser_claims(item_id,owner,job,context,claim,proof,expires_at) "
                     "VALUES(?,?,?,?,?,?,?)",
@@ -609,6 +766,10 @@ class MetaBrowser:
         proof = json.loads(row["proof"])
         if not fresh(proof, self.clock()) or not self.backend(account, "health", {})["healthy"]:
             raise Conflict("当前身份或上下文观察已过期")
+        policy = self.store.one("SELECT t.policy FROM tasks t JOIN items i ON i.task_id=t.id WHERE i.id=?", (item_id,))
+        if (policy and json.loads(policy["policy"]).get("local_ig_window_override_until")
+                and not latest_reply_review(proof, claim["payload"]["target"], self.clock())):
+            raise Conflict("InstagramLatestReplyReviewRequired")
         from .meta_coordination import LegacyCoordination
 
         coordination = LegacyCoordination(self.connection(account["id"]))
@@ -634,6 +795,12 @@ class MetaBrowser:
         )
         with self.store.connect(write=True) as db:
             guarded_at = self.clock()
+            current = db.execute(
+                "SELECT identity,profile_url,browser,observation FROM meta_browser_accounts WHERE account_id=?",
+                (account["id"],),
+            ).fetchone()
+            if not current or not identity_matches(current, json.loads(current["observation"]), guarded_at):
+                raise Conflict("当前浏览器身份观察已过期")
             if account["platform"] == "facebook":
                 claim_result = json.loads(row["result"])
                 claim_result["submission_guarded_at"] = guarded_at

@@ -58,7 +58,7 @@ def record_publication(db, item_id, result, now):
         "INSERT INTO publication_evidence VALUES(?,?,?,?) "
         "ON CONFLICT(item_id) DO UPDATE SET "
         "published_at=COALESCE(excluded.published_at,publication_evidence.published_at), "
-        "verified_at=excluded.verified_at,timestamp_source=CASE "
+        "verified_at=MIN(excluded.verified_at,publication_evidence.verified_at),timestamp_source=CASE "
         "WHEN excluded.published_at IS NOT NULL THEN 'platform' "
         "ELSE publication_evidence.timestamp_source END",
         (item_id, published, now, "platform" if published is not None else "unavailable"),
@@ -165,6 +165,12 @@ class Statistics:
                     "confirmed_without_publication_time": sum(
                         r["published_at"] is None for r in confirmed
                     ),
+                    "verified_without_publication_time_in_period": sum(
+                        r["published_at"] is None
+                        and r["verified_at"] is not None
+                        and since <= r["verified_at"] < until
+                        for r in confirmed
+                    ),
                     "pending_verification": sum(
                         r["status"] in {"scheduled", "unknown"} for r in items
                     ),
@@ -183,6 +189,7 @@ class Statistics:
             "planned_items",
             "published_success",
             "confirmed_without_publication_time",
+            "verified_without_publication_time_in_period",
             "pending_verification",
             "replyable_success",
             "observed_replies",
@@ -207,6 +214,7 @@ class Statistics:
             "platforms": platforms,
             "totals": totals,
             "publication_time_basis": "verified_platform_timestamp",
+            "untimed_confirmation_basis": "first_verified_at",
             "reply_basis": "other_users_direct_replies;received_by_reply_time;responded_by_publication_time",
         }
 

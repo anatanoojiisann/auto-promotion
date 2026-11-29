@@ -295,15 +295,21 @@ async function render() {
       content: "共享内容池",
       campaigns: "推广活动",
       growth: "业务增长",
+      local: "本机运行",
+      wake: "任务唤醒",
       inbox: "回复待办",
       feeds: "内容采集来源",
       templates: "任务模板",
       interactions: "高频互动",
+      "content-workflow": "内容创作",
     }[section] || "任务中心");
   if (hash.startsWith("tasks/")) return renderTask(hash.slice(6));
   if (hash.startsWith("campaigns/")) return renderCampaign(hash.slice(10));
   if (hash.startsWith("growth/")) return renderGrowthGoal(hash.slice(7));
   if (section === "interactions") return renderInteractions(hash.split("/")[1]);
+  if (section === "content-workflow") return renderContentWorkflow();
+  if (section === "local") return renderLocalOperations();
+  if (section === "wake") return renderWakeWorkbench();
   if (section === "growth") return renderGrowth();
   if (section === "inbox") return renderInbox();
   if (section === "feeds") return renderFeeds();
@@ -348,9 +354,9 @@ async function renderStatistics(day = "") {
       '<button id="refresh-statistics" class="secondary">刷新统计</button>',
     ) +
     `<div class="toolbar"><label for="statistics-day">统计日期</label><input id="statistics-day" type="date" value="${esc(selectedDay)}" max="${esc(new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }))}"><span class="muted">截至 ${esc(fmt(snapshot.until))}</span></div>
-    <div class="stats"><span class="stat"><strong>${total.published_success}</strong>已核验发布</span><span class="stat"><strong>${metric(total.responded_interactions)}</strong>有他人回复的互动</span><span class="stat"><strong>${metric(total.received_replies)}</strong>收到回复总条数</span><span class="stat"><strong>${total.pending_verification}</strong>所有日期待核验</span></div>
-    <div class="banner warning">已排期与结果未知不计入发布成功。回复尚未采集时显示“不可统计”；已核验但缺少实际发布时间的 ${total.confirmed_without_publication_time} 条另列待补时间。</div>
-    <div class="surface"><div class="table-wrap" role="region" aria-label="各平台互动统计，可横向滚动" tabindex="0"><table><thead><tr><th>平台</th><th>发布成功</th><th>当日已排期</th><th>当日未知</th><th>有回复的互动</th><th>收到回复</th><th>回复率</th><th>数据覆盖</th></tr></thead><tbody>${snapshot.platforms.map((p) => `<tr><td>${platform(p.platform)}</td><td>${p.published_success}<span class="sub">待补发布时间 ${p.confirmed_without_publication_time}</span></td><td>${p.planned_statuses.scheduled}</td><td>${p.planned_statuses.unknown}</td><td>${metric(p.responded_interactions)}</td><td>${metric(p.received_replies)}</td><td>${p.reply_rate === null ? "—" : (p.reply_rate * 100).toFixed(1) + "%"}</td><td>${p.live_accounts ? esc(feedback[p.feedback_status]) : "未接入真实账号"}${p.observed_replies ? `<span class="sub">已观察到 ${p.observed_replies} 条回复</span>` : ""}</td></tr>`).join("")}</tbody></table></div></div>
+    <div class="stats"><span class="stat"><strong>${total.published_success}</strong>按平台时间发布</span><span class="stat"><strong>${metric(total.verified_without_publication_time_in_period)}</strong>当期已核验 · 发布时间待补</span><span class="stat"><strong>${metric(total.responded_interactions)}</strong>有他人回复的互动</span><span class="stat"><strong>${metric(total.received_replies)}</strong>收到回复总条数</span><span class="stat"><strong>${total.pending_verification}</strong>所有日期待核验</span></div>
+    <div class="banner warning">已排期与结果未知不计入发布成功。回复尚未采集时显示“不可统计”；待补时间的结果按首次核验日期列示；所有日期共 ${total.confirmed_without_publication_time} 条。</div>
+    <div class="surface"><div class="table-wrap" role="region" aria-label="各平台互动统计，可横向滚动" tabindex="0"><table><thead><tr><th>平台</th><th>发布成功</th><th>当日已排期</th><th>当日未知</th><th>有回复的互动</th><th>收到回复</th><th>回复率</th><th>数据覆盖</th></tr></thead><tbody>${snapshot.platforms.map((p) => `<tr><td>${platform(p.platform)}</td><td>${p.published_success}<span class="sub">当期已核验 · 发布时间待补 ${metric(p.verified_without_publication_time_in_period)}</span></td><td>${p.planned_statuses.scheduled}</td><td>${p.planned_statuses.unknown}</td><td>${metric(p.responded_interactions)}</td><td>${metric(p.received_replies)}</td><td>${p.reply_rate === null ? "—" : (p.reply_rate * 100).toFixed(1) + "%"}</td><td>${p.live_accounts ? esc(feedback[p.feedback_status]) : "未接入真实账号"}${p.observed_replies ? `<span class="sub">已观察到 ${p.observed_replies} 条回复</span>` : ""}</td></tr>`).join("")}</tbody></table></div></div>
     <div class="surface padded mt-24"><h2>定时报告</h2><p class="help">每三小时保存一次；20:00 保存截至当时的累计，次日 00:00 补齐完整自然日。恢复运行后补跑遗漏报告，迟到核验会更新原报告版本。</p><p class="muted">${history.scheduler_running ? "报告调度运行中" : "报告调度未运行，启动工作台调度器后自动恢复"}</p>${history.reports.length ? `<div class="table-wrap" role="region" aria-label="历史统计报告，可横向滚动" tabindex="0"><table><thead><tr><th>截止时间</th><th>报告</th><th>期间发布</th><th>当日累计发布</th><th>期间收到回复</th><th>版本</th></tr></thead><tbody>${history.reports.map((r) => `<tr><td>${esc(fmt(r.cutoff))}</td><td>${esc(labels[r.kind])}</td><td>${r.content.period.totals.published_success}</td><td>${r.content.daily.totals.published_success}</td><td>${metric(r.content.period.totals.received_replies)}</td><td>${r.revision}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">尚无已保存的报告。</p>'}</div>`;
   $("#refresh-statistics").onclick = (e) =>
     busy(e.target, () => renderStatistics($("#statistics-day").value));
@@ -374,12 +380,30 @@ async function metaBrowserPanel() {
     busy: "原流程仍在观察或执行",
     unknown: "原流程有未决状态",
   };
+  const identityLabels = {
+    connected: "已连接",
+    interactive_verified: "最近已核验身份",
+    reconnecting: "自动核验中",
+    awaiting_check: "等待下次自动核验",
+    browser_offline: "浏览器未连通，将自动等待",
+    login_required: "请在原浏览器重新登录",
+    platform_verification: "请在原浏览器完成平台验证",
+    account_mismatch: "请切回登记的账号",
+    identity_unverified: "无法确认当前登录账号",
+    manual_check: "等待浏览器身份核验",
+    disabled: "账号已停用",
+  };
   openPanel(
     "Facebook / IG 浏览器互动",
     `
     ${status.cloud_catalog_pending ? '<div class="banner warning">接入已保存，等待队列服务更新；暂不执行新互动。</div>' : ""}
     <p class="help">沿用现有账号和浏览器。新任务在明确启动后进入统一队列，到期由桌面执行端接单。</p>
-    ${status.accounts.map((a) => `<article class="item-preview"><strong>${esc(a.label || a.external_id)}</strong><p>${esc(a.browser)} · ${a.identity_observation_fresh ? "最近已核验身份" : "等待浏览器身份核验"}</p>${a.sources.map((s) => `<p class="help">${esc(s.coordination_only ? "共享冷却与历史记录" : labels[s.state] || s.state)} · <button class="text-button" data-meta-task="${esc(s.task_id)}">查看历史任务</button></p>`).join("")}</article>`).join("")}
+    ${status.accounts.map((a) => {
+      const identity = a.local_identity;
+      const last = identity?.last_verified_at ?? a.identity_observed_at;
+      const text = identityLabels[identity?.state] ?? (a.identity_observation_fresh ? "最近已核验身份" : "等待浏览器身份核验");
+      return `<article class="item-preview"><strong>${esc(a.label || a.external_id)}</strong><p>${esc(a.browser)} · ${esc(text)}</p>${last ? `<p class="help">上次核验 ${esc(new Date(last * 1000).toLocaleString())}</p>` : ""}${a.sources.map((s) => `<p class="help">${esc(s.coordination_only ? "共享冷却与历史记录" : labels[s.state] || s.state)} · <button class="text-button" data-meta-task="${esc(s.task_id)}">查看历史任务</button></p>`).join("")}</article>`;
+    }).join("")}
     <p>等待执行 ${queue.jobs.length} 条；待核对 ${queue.unresolved.length} 条；旧记录待补核验 ${queue.unverified_history} 条。</p>
     <p class="help">旧任务保留原状态，历史条目不会重新进入发送队列。未决提交只核对回执。</p>
     <button id="meta-import-existing" class="secondary">同步已有账号和旧任务</button>`,
@@ -1312,7 +1336,7 @@ async function renderTask(id) {
     heading(
       esc(t.name),
       "计划时间以北京时间显示；逐项保存执行结果和核验记录。",
-      `<div class="actions"><span id="task-state">${taskExecutionBadge(t)}</span><button class="secondary compact" id="refresh-task">刷新</button></div>`,
+      `<div class="actions"><span id="task-state">${taskExecutionBadge(t)}</span>${["draft", "paused"].includes(t.state) ? `<a class="text-button" href="#wake?review_task=${encodeURIComponent(t.id)}">安排复核唤醒</a>` : ""}<button class="secondary compact" id="refresh-task">刷新</button></div>`,
     ) +
     `<div id="task-execution">${taskExecutionPanel(t)}</div>` +
     taskChannelPanel(t) +
@@ -1462,6 +1486,10 @@ const executionSteps = {
   completed: "核验完成",
 };
 function taskExecutionBadge(t) {
+  if (t.progress) {
+    const p = t.progress;
+    return `<span class="badge ${p.outcome === "confirmed" ? "green" : "amber"}">${esc(p.label)} · ${p.confirmed}/${p.planned}</span>`;
+  }
   if (t.state === "completed") {
     const d = t.delivery_summary;
     if (!d) return '<span class="badge amber">批次已结束 · 送达未验证</span>';
@@ -1484,6 +1512,15 @@ function taskExecutionBadge(t) {
   return `<span class="badge ${status === "running" ? "green" : "amber"}">${labels[status]}</span>`;
 }
 function taskExecutionPanel(t) {
+  if (t.progress) {
+    const p = t.progress;
+    return `<div class="banner" id="task-delivery"><div><strong>${esc(p.label)}</strong><p>计划 ${p.planned} · 已尝试 ${p.attempted} · 已确认 ${p.confirmed} · 未知 ${p.unknown} · 错过窗口 ${p.missed} · 待处理 ${p.not_attempted}</p>
+    ${p.last_action ? `<p>最近动作 ${esc(p.last_action.label || p.last_action.kind)} · ${fmt(p.last_action.at)}</p>` : ""}
+    ${p.blockers.length ? `<p>当前等待 ${(p.blocker_details || p.blockers.map(reason => ({message: reason}))).map(b => esc(b.message)).join("、")}</p>` : ""}
+    ${p.next_check_at ? `<p>下次处理 ${fmt(p.next_check_at)}</p>` : ""}
+    ${p.pause ? `<p>暂停来源 ${esc(p.pause.source || "未知")} · ${esc(p.pause.reason || "原因未记录")}</p>` : ""}
+    </div></div>`;
+  }
   const flow = t.readiness?.workflow;
   const service = flow?.service_observation;
   const observation = service
@@ -1589,6 +1626,8 @@ function itemEditor(t) {
       action:
         t.policy.allow_owned_x_posts && live.platform === "x"
           ? "post"
+          : live.platform === "x"
+            ? "reply"
           : tiktokUsesPublicBrowser(live)
             ? "comment"
             : live.execution_backend === "desktop"
@@ -1845,11 +1884,25 @@ function itemEditor(t) {
     $("#append-item").onclick = () => {
       collect();
       const p = blank();
-      if (items.length)
+      if (items.length) {
+        const interaction = [
+          "comment", "manual_comment", "reply", "reply_direct_message",
+          "like", "quote", "repost",
+        ].includes(p.action);
+        const account = t.account_snapshot.find((a) => a.id === p.account_id);
+        const minimum = interaction && t.policy.quota_snapshot?.interaction_counts_removed
+          ? t.policy.min_interval
+          : Math.max(t.policy.min_interval, account?.min_interval ?? 0);
+        let interval = minimum;
+        if (interaction) {
+          const [low, high] = t.policy.interaction_interval_seconds ||
+            [Math.max(1800, minimum), Math.max(4200, minimum)];
+          interval = low + Math.floor(Math.random() * (high - low + 1));
+        }
         p.scheduled_at = new Date(
-          new Date(items.at(-1).scheduled_at).getTime() +
-            Math.max(t.policy.min_interval, 120) * 1000,
+          new Date(items.at(-1).scheduled_at).getTime() + interval * 1000,
         ).toISOString();
+      }
       items.push(p);
       draw();
     };
@@ -2083,12 +2136,17 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("DOMContentLoaded", async () => {
   try {
     await api("/session", "POST");
-    if (
-      ["statistics", "effects"].includes(
+    if (location.hash.slice(1).split(/[/?]/)[0] === "content-workflow") {
+      // The content workbench needs accounts, not the full historical task catalogue.
+      state.accounts = await api("/accounts");
+      await render();
+      refresh().catch((e) => toast(e.message, true));
+    } else if (
+      ["statistics", "effects", "wake"].includes(
         location.hash.slice(1).split(/[/?]/)[0],
       )
     ) {
-      // Render read-only statistics before loading the complete task catalogue.
+      // These pages can open before the full task catalogue has loaded.
       await render();
       refresh().catch((e) => toast(e.message, true));
     } else {

@@ -65,6 +65,7 @@ def project_statistics(data):
         "published_success",
         "pending_verification",
         "confirmed_without_publication_time",
+        "verified_without_publication_time_in_period",
         "observed_replies",
     )
     platforms = []
@@ -91,6 +92,9 @@ def project_statistics(data):
             "published_success": number(t.get("published_success")),
             "confirmed_without_publication_time": number(
                 t.get("confirmed_without_publication_time")
+            ),
+            "verified_without_publication_time_in_period": number(
+                t.get("verified_without_publication_time_in_period")
             ),
         },
     }
@@ -241,7 +245,7 @@ class AlertSources:
                     next_at = max(next_at, epoch(policy["starts_at"])) if eligibility else 0
                 waiting = "按固定清单处理并核验回执"
                 if task["state"] == "paused":
-                    waiting = "用户已暂停任务"
+                    waiting = "任务已暂停，来源和原因请查看任务记录"
                 elif task["state"] == "cancelled":
                     waiting = "任务已取消"
                 elif counts.get("unknown") or counts.get("scheduled"):

@@ -34,7 +34,8 @@ class Growth:
     def save_goal(self, value, identifier=None):
         if identifier:
             old = self.goal(identifier)["payload"]
-            if old["mode"] != value.mode or old["app_store_url"] != value.app_store_url:
+            if (old["mode"] != value.mode or old["app_store_url"] != value.app_store_url
+                    or old.get("product_kind", "app") != value.product_kind or old.get("product_url", "") != value.product_url):
                 raise Conflict("应用与真实／模拟范围不能更改，请创建新业务目标")
         for campaign_id in value.campaign_ids:
             campaign = Campaigns(self.engine).get(campaign_id, limit=1)
@@ -62,13 +63,18 @@ class Growth:
         ]
         for row in rows:
             p = row["payload"]
-            row["url"] = (
-                goal["app_store_url"]
-                + "?"
-                + urlencode({"pt": p["provider_token"], "ct": p["campaign_token"], "mt": "8"})
-                if p["provider_token"]
-                else None
-            )
+            if goal.get("product_kind") == "website":
+                from urllib.parse import urlsplit, urlunsplit, parse_qsl
+                url = urlsplit(goal["product_url"])
+                query = dict(parse_qsl(url.query))
+                query.update(utm_source="auto_promotion", utm_campaign=p["campaign_token"])
+                row["url"] = urlunsplit((url.scheme, url.netloc, url.path, urlencode(query), ""))
+            else:
+                row["url"] = (
+                    goal["app_store_url"] + "?" +
+                    urlencode({"pt": p["provider_token"], "ct": p["campaign_token"], "mt": "8"})
+                    if p["provider_token"] else None)
+
         return rows
 
     def add_channel(self, goal_id, value):
@@ -103,12 +109,17 @@ class Growth:
         return next(c for c in self.channels(goal_id) if c["id"] == identifier)
 
     def import_events(self, goal_id, values):
-        self.goal(goal_id)
+        goal = self.goal(goal_id)["payload"]
         channels = {c["id"] for c in self.channels(goal_id)}
         imported = duplicates = 0
         now = self.clock()
         with self.store.connect(write=True) as db:
             for value in sorted(values, key=lambda v: (epoch(v.occurred_at), v.kind == "refund")):
+                website = goal.get("product_kind") == "website"
+                allowed = {"first_visit", "add_to_cart", "order", "refund"} if website else {
+                    "first_download", "first_generation", "trial_start", "first_charge", "refund"}
+                if value.kind not in allowed:
+                    raise Conflict("ConversionProductMismatch")
                 at = epoch(value.occurred_at)
                 if at <= 0 or at > now:
                     raise Conflict("事件发生时间必须为过去的实际时间")
@@ -135,17 +146,17 @@ class Growth:
                 ]
                 if value.kind != "refund" and any(e["kind"] == value.kind for e in previous):
                     raise Conflict("同一匿名用户的首次事件／试用已经登记，不能重复计数")
-                if value.kind in {"first_charge", "refund"}:
+                if value.kind in {"first_charge", "refund", "order"}:
                     transactions = [
                         decode(dict(r), "payload")
                         for r in db.execute(
-                            "SELECT * FROM conversion_events WHERE goal_id=? AND kind IN ('first_charge','refund') "
+                            "SELECT * FROM conversion_events WHERE goal_id=? AND kind IN ('first_charge','refund','order') "
                             "AND json_extract(payload,'$.transaction_id')=?",
                             (goal_id, value.transaction_id),
                         )
                     ]
-                    charges = [e for e in transactions if e["kind"] == "first_charge"]
-                    if value.kind == "first_charge" and charges:
+                    charges = [e for e in transactions if e["kind"] in {"first_charge", "order"}]
+                    if value.kind in {"first_charge", "order"} and charges:
                         raise Conflict("交易已登记，不能跨来源重复计算扣费")
                     if value.kind == "refund":
                         if not charges or charges[0]["subject_hash"] != subject:
@@ -214,6 +225,12 @@ class Growth:
         goal = self.goal(goal_id)["payload"]
         start, end, now = epoch(goal["starts_at"]), epoch(goal["ends_at"]), self.clock()
         countries = set(goal["countries"])
+        website = goal.get("product_kind") == "website"
+        entry_kind = "first_visit" if website else "first_download"
+        purchase_kind = "order" if website else "first_charge"
+        funnel_kinds = ("first_visit", "add_to_cart", "order") if website else (
+            "first_download", "first_generation", "trial_start", "first_charge")
+
         rows = [
             decode(r, "payload")
             for r in self.store.rows(
@@ -224,7 +241,7 @@ class Growth:
         cohort = {
             r["subject_hash"]: r
             for r in accepted
-            if r["kind"] == "first_download" and start <= r["occurred_at"] < end
+            if r["kind"] == entry_kind and start <= r["occurred_at"] < end
         }
         events = [
             r
@@ -234,7 +251,7 @@ class Growth:
         ]
         funnel = {
             kind: len({r["subject_hash"] for r in events if r["kind"] == kind})
-            for kind in ("first_download", "first_generation", "trial_start", "first_charge")
+            for kind in funnel_kinds
         }
         trials = [r for r in events if r["kind"] == "trial_start"]
         mature = [r for r in trials if epoch(r["payload"]["trial_ends_at"]) <= now]
@@ -247,9 +264,9 @@ class Growth:
         )
         revenue = defaultdict(lambda: {"charges_minor": 0, "refunds_minor": 0, "net_minor": 0})
         for row in events:
-            if row["kind"] in {"first_charge", "refund"}:
+            if row["kind"] in {"first_charge", "order", "refund"}:
                 p = row["payload"]
-                field = "charges_minor" if row["kind"] == "first_charge" else "refunds_minor"
+                field = "charges_minor" if row["kind"] in {"first_charge", "order"} else "refunds_minor"
                 revenue[p["currency"]][field] += p["amount_minor"]
         for amounts in revenue.values():
             amounts["net_minor"] = amounts["charges_minor"] - amounts["refunds_minor"]
@@ -291,7 +308,7 @@ class Growth:
                 spend[m["currency"]] += m["spend_minor"]
         # Aggregate App Store reports and anonymous event counts are separate populations.
         downloads = total("first_downloads")
-        linked = sum(1 for r in events if r["kind"] == "first_download" and r["channel_id"])
+        linked = sum(1 for r in events if r["kind"] == entry_kind and r["channel_id"])
         interactions = []
         if goal["campaign_ids"]:
             placeholders = ",".join("?" for _ in goal["campaign_ids"])
@@ -311,19 +328,20 @@ class Growth:
         today_count = sum(
             datetime.fromtimestamp(i["published_at"], zone).date() == today for i in interactions
         )
-        cac = (
-            spend[goal["currency"]] / funnel["first_charge"]
-            if goal["currency"] in spend and funnel["first_charge"]
-            else None
-        )
+        attributed_paid = len({r["subject_hash"] for r in events
+            if r["kind"] == purchase_kind and cohort[r["subject_hash"]]["channel_id"]})
+        cac = (spend[goal["currency"]] / attributed_paid
+               if goal["currency"] in spend and attributed_paid else None)
         return {
             "goal": self.goal(goal_id),
             "observed_at": now,
-            "cohort_basis": "first_download_in_goal_window",
+            "cohort_basis": entry_kind + "_in_goal_window",
+            "attributed_paid": attributed_paid,
             "data_status": "partial_import" if rows or metrics else "not_connected",
             "event_funnel": funnel,
             "attributed_event_downloads": linked,
-            "unattributed_event_downloads": funnel["first_download"] - linked,
+            "attributed_entries": linked,
+            "unattributed_event_downloads": funnel[entry_kind] - linked,
             "excluded_country_events": len(rows) - len(accepted),
             "events_without_cohort_download": sum(
                 r["subject_hash"] not in cohort for r in accepted
@@ -354,7 +372,7 @@ class Growth:
                 "store_downloads": downloads / goal["downloads_target"]
                 if downloads is not None and goal["downloads_target"]
                 else None,
-                "observed_paid": funnel["first_charge"] / goal["paid_target"]
+                "observed_paid": funnel[purchase_kind] / goal["paid_target"]
                 if goal["paid_target"]
                 else None,
             },

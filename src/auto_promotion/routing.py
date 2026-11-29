@@ -23,7 +23,6 @@ POOLS = frozenset(
     + ["tiktok.tabbit"]
     + [f"{p}.manual" for p in PLATFORMS]
     + [f"simulation.{p}" for p in PLATFORMS]
-    + [f"{p}.phone" for p in PLATFORMS]
 )
 
 
@@ -54,21 +53,9 @@ class ExecutionRoute:
 
 
 def task_route(account, payload, method, registry):
-    default = route_for(account, payload)
-    if method != "phone" or default.transport in {"phone", "simulation", "manual"}:
-        return default
-    # Keep explicit phone work in the native pool even when a binding is missing.
-    service = getattr(registry, "phone_social", None)
-    binding = service.shared_account_binding(account) if service else None
-    return ExecutionRoute(
-        account["platform"],
-        "phone",
-        account["platform"] + ".phone",
-        default.identity,
-        "phone:" + digest(binding.device_id) if binding else None,
-        "phone",
-        binding.node_os if binding else "any",
-    )
+    if method == "phone":
+        raise BackendError("PhonePromotionMigrated")
+    return route_for(account,payload)
 
 
 def route_for(account, payload=None, *, profile=None):
@@ -85,22 +72,7 @@ def route_for(account, payload=None, *, profile=None):
         except BackendError:
             profile = {}
     if profile.get("connection_type") == "phone_fleet":
-        binding = profile.get("phone_fleet", {})
-        if not binding.get("device_id") or binding.get("node_os", "any") not in {
-            "any",
-            "windows",
-            "macos",
-        }:
-            raise BackendError("PhoneFleetBindingInvalid")
-        return ExecutionRoute(
-            platform,
-            "phone",
-            platform + ".phone",
-            identity,
-            "phone:" + digest(binding["device_id"]),
-            "phone",
-            binding.get("node_os", "any"),
-        )
+        raise BackendError("PhonePromotionMigrated")
     transport = TRANSPORTS[platform]
     resource = None
     if platform in {"facebook", "instagram", "tiktok"}:

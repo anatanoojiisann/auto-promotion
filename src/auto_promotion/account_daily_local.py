@@ -7,10 +7,14 @@ from .store import Store
 KEY = "x_local_account_daily_unlimited_v1"
 
 
-def enabled(db, platform):
-    if platform != "x":
+def enabled(db, platform, account_id=None):
+    if platform == "x":
+        key = KEY
+    elif platform == "facebook" and account_id:
+        key = f"facebook_local_account_daily_unlimited_v1:{account_id}"
+    else:
         return False
-    row = db.execute("SELECT value FROM meta WHERE key=?", (KEY,)).fetchone()
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return bool(row and row[0] == "1")
 
 
@@ -65,3 +69,17 @@ def enable(engine):
             )
             Store.audit(db, "account.local_x_daily_unlimited_enabled", {}, now=engine.clock())
     return {"enabled": True, "platform": "x", "channel": "local", "already_enabled": was_enabled}
+
+
+def enable_facebook_account(engine, account_id):
+    """Persist a local daily opt-out for one explicitly selected Facebook account."""
+    with engine.store.connect(write=True) as db:
+        account = db.execute("SELECT platform FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not account or account[0] != "facebook":
+            raise ValueError("A registered Facebook account is required")
+        was_enabled = enabled(db, "facebook", account_id)
+        if not was_enabled:
+            key = f"facebook_local_account_daily_unlimited_v1:{account_id}"
+            db.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, "1"))
+            Store.audit(db, "account.local_facebook_daily_unlimited_enabled", {"account_id": account_id}, now=engine.clock())
+    return {"enabled": True, "account_id": account_id, "platform": "facebook", "channel": "local", "already_enabled": was_enabled}

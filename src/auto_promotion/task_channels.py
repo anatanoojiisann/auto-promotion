@@ -357,21 +357,26 @@ def snapshot(engine, task):
     from .execution_channels import read_state
 
     state, now = read_state(engine.store), engine.clock()
-    from .local_authorization import authorization_route
+    from .local_authorization import authorization_route, pending_account_request
 
     current_local_accounts = set()
     supported_accounts = []
+    pending_requests = {}
     with engine.store.connect() as db:
         for account_id in task["account_ids"]:
             account = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
             if not account or account["mode"] != "live":
                 continue
             try:
-                authorization_route(engine, db, dict(account), task["policy"])
+                route = authorization_route(engine, db, dict(account), task["policy"])
             except Exception:
                 # One unavailable adapter must not hide another account's controls.
                 continue
             supported_accounts.append(account_id)
+            pending = pending_account_request(db, route.identity, now)
+            if pending:
+                pending["error"] = safe_channel_code(pending["error"]) if pending["error"] else None
+                pending_requests[account_id] = pending
         store = db.execute("SELECT value FROM meta WHERE key='execution_store_id'").fetchone()
         node = os.getenv("AP_NODE_ID", socket.gethostname())
         from .local_primary import configured, valid
@@ -433,6 +438,7 @@ def snapshot(engine, task):
         "intent_source": task["policy"].get("execution_channel_source", ""),
         "accounts": rows,
         "local_authorization_accounts": supported_accounts,
+        "pending_account_coordination": pending_requests,
         "local_authorizations": engine.store.rows(
             "SELECT account_id,task_id,state,error,until_at,updated_at FROM channel_authorization_requests "
             "WHERE task_id=?",
@@ -477,12 +483,14 @@ def control_plan(engine, task_id, account_id, policy, *, authorization_only=Fals
             and original_fence_valid(db, bound, engine.clock(), task_id)
         )
     if primary:
-        if authorization_only:
-            raise CloudUnavailable("LocalPrimaryTaskAuthorizationNotRequired")
         if channel != "local":
             raise CloudUnavailable("LocalPrimaryCloudTaskHeld")
         if not grant:
             raise CloudUnavailable("LocalPrimaryAccountNotAuthorized")
+        if authorization_only:
+            from .local_authorization import LocalPrimaryAuthorizationNotRequired
+
+            raise LocalPrimaryAuthorizationNotRequired()
         return dict(
             task_id=task_id,
             account_id=account_id,
