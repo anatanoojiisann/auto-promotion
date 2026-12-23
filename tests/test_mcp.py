@@ -128,9 +128,35 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(str(rejected.exception))
 
+    def assert_reader_catalog(self, tools):
+        readers = {
+            "read_facebook_post_context",
+            "read_facebook_reel_metadata",
+            "read_facebook_post_native",
+            "read_facebook_post_metadata",
+            "read_x_fxembed_context",
+        }
+        self.assertTrue(readers <= tools.keys())
+        for name in readers:
+            self.assertTrue(tools[name].annotations.openWorldHint)
+            self.assertFalse(tools[name].annotations.destructiveHint)
+        self.assertTrue(tools["public_context_status"].annotations.readOnlyHint)
+        self.assertFalse(tools["public_context_status"].annotations.openWorldHint)
+        self.assertTrue(tools["local_release_status"].annotations.readOnlyHint)
+        self.assertFalse(tools["local_release_status"].annotations.openWorldHint)
+        self.assertIn("facebook_read", tools)
+        self.assertEqual(len(tools), 88)
+
+    async def test_reader_status_is_read_only_on_unmanaged_main(self):
+        status = await self.call("local_release_status", release="sample-test")
+        self.assertIsNone(status["release"])
+        self.assertFalse(status["preflight"]["sealed"])
+        self.assertFalse(status["preflight"]["drain_blockers"])
+        self.assertFalse((await self.call("public_context_status"))["external_interactions"])
+
     async def test_catalog_and_accounts_cover_all_six_platforms(self):
         tools = {t.name: t for t in await self.server.list_tools()}
-        self.assertEqual(len(tools), 80)
+        self.assert_reader_catalog(tools)
         self.assertTrue({"produce_interaction_content", "get_content_production"} <= tools.keys())
         self.assertTrue(
             {
@@ -140,7 +166,6 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             }
             <= tools.keys()
         )
-        # Main8a003dd adds these two local read-only tools to the prior70.
         for name in ("engagement_statistics", "engagement_history"):
             self.assertIn(name, tools)
             self.assertTrue(tools[name].annotations.readOnlyHint)
@@ -357,7 +382,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     initialized = await client.initialize()
                     self.assertEqual(initialized.serverInfo.name, "Auto Promotion")
                     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                    self.assertEqual(len(tools), 80)
+                    self.assert_reader_catalog(tools)
                     self.assertTrue(
                         {"produce_interaction_content", "get_content_production"} <= tools.keys()
                     )

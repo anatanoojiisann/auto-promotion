@@ -424,6 +424,82 @@ def create_server(
         """Configure DM task capability after inbox observation; never enable live writer or send."""
         return invoke(lambda: tiktok_browser.messages.enable(account_id, enabled))
 
+    @server.tool(annotations=remote_read)
+    def read_x_fxembed_context(
+        account_id: str, post_id: str, source_author: str = "", pages: int = 3
+    ) -> dict:
+        """Public ID preview only. No account session, native authorization, receipt or full coverage."""
+        from .fx_public import context
+
+        return invoke(context, engine, account_id, post_id, source_author, pages)
+
+    @server.tool(annotations=read)
+    def public_context_status() -> dict:
+        """Report installed parser integrity and public reader cooldowns without a network request."""
+        from .reel_metadata import status
+
+        return invoke(status, engine)
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_context(account_id: str, instance: str, target: str) -> dict:
+        """Research only. Bind the visible post and comments using a native story and independent public permalink."""
+        from .post_binding import context
+
+        return invoke(context, engine, account_id, instance, target)
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_native(account_id: str, instance: str, target: str) -> dict:
+        """Read a single enrolled public profile post for attribution checks. Never a submission or permission."""
+        from .facebook_reading import read
+
+        return invoke(lambda: read(engine, account_id, instance, target=target, post_context=True))
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_metadata(account_id: str, target: str) -> dict:
+        """Read a single public Facebook post with yt-dlp. Research evidence only."""
+        from .reel_metadata import context
+
+        return invoke(lambda: context(engine, account_id, target, post=True))
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_reel_metadata(account_id: str, target: str) -> dict:
+        """Read public Reel author, caption and time with field provenance. No login, media download, permission or receipt."""
+        from .reel_metadata import context
+
+        return invoke(context, engine, account_id, target)
+
+    @server.tool(annotations=remote_read)
+    def facebook_read(
+        account_id: str, instance: str, query: str = "", target: str = "", group: str = ""
+    ) -> dict:
+        """Observe a registered Facebook page, group, profile post or Reel."""
+        from .facebook_reading import read
+        from .facebook_visible import read_bound_post
+
+        def observe(url, pending):
+            return read(
+                engine, account_id, instance, query=query, target=url, group=group, pending=pending
+            )
+
+        return invoke(lambda: read_bound_post(target, observe))
+
+    @server.tool(annotations=read)
+    def local_release_status(release: str | None = None) -> dict:
+        """Read upgrade and rollback status, or preflight a named local release."""
+        from .local_release_control import preflight, state
+
+        with engine.store.connect() as db:
+            result = {
+                "release": state(db),
+                "loaded_release": os.getenv("AP_MANAGED_RELEASE"),
+                "runtime": runtime,
+            }
+            if os.environ.get("AP_FACEBOOK_READER_ACCOUNT", "").strip():
+                result["facebook_post_context"] = "native_story_v1"
+            if release is not None:
+                result["preflight"] = preflight(db, engine.store.path, release)
+            return result
+
     @server.tool(annotations=read)
     def system_status() -> dict:
         """Read MCP/platform readiness and execution switches without contacting platforms."""

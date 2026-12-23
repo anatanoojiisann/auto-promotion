@@ -30,7 +30,7 @@ auto-promotion-mcp = "auto_promotion.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-auto_promotion = ["web/*.html", "web/*.css", "web/*.js"]
+auto_promotion = ["reader_js/*.js", "post_story.js", "fx_public.ps1", "yt_dlp-*.whl", "web/*.html", "web/*.css", "web/*.js"]
 
 [tool.ruff]
 target-version = "py311"

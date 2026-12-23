@@ -29,3 +29,6 @@ output/
 
 # Isolated development services, private credentials and test output
 .local/
+
+# Local integrity-pinned reader dependency
+*.whl
