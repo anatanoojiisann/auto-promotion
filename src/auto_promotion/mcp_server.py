@@ -492,7 +492,13 @@ def create_server(
         from .local_release_control import preflight, state
 
         with engine.store.connect() as db:
-            result = {"release": state(db), "loaded_release": os.getenv("AP_MANAGED_RELEASE"), "runtime": runtime}
+            result = {
+                "release": state(db),
+                "loaded_release": os.getenv("AP_MANAGED_RELEASE"),
+                "runtime": runtime,
+            }
+            if os.environ.get("AP_FACEBOOK_READER_ACCOUNT", "").strip():
+                result["facebook_post_context"] = "native_story_v1"
             if release is not None:
                 result["preflight"] = preflight(db, engine.store.path, release)
             return result
@@ -796,16 +802,70 @@ def create_server(
                                      context=context, context_source=context_source, account_id=account_id, priority=priority))
 
     @server.tool(annotations=remote_read)
-    def facebook_read(account_id: str, instance: str, query: str = "", target: str = "", group: str = "") -> dict:
-        """Read one Facebook search or exact group post using an enrolled Tabbit session. Never send."""
+    def read_x_fxembed_context(
+        account_id: str, post_id: str, source_author: str = "", pages: int = 3
+    ) -> dict:
+        """Public ID preview only. No account session, native authorization, receipt or full coverage."""
+        from .fx_public import context
+
+        return invoke(context, engine, account_id, post_id, source_author, pages)
+
+    @server.tool(annotations=read)
+    def public_context_status() -> dict:
+        """Report installed parser integrity and public reader cooldowns without a network request."""
+        from .reel_metadata import status
+
+        return invoke(status, engine)
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_context(account_id: str, instance: str, target: str) -> dict:
+        """Research only. Bind the visible post and comments using a native story and independent public permalink."""
+        from .post_binding import context
+
+        return invoke(context, engine, account_id, instance, target)
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_native(account_id: str, instance: str, target: str) -> dict:
+        """Read a single enrolled public profile post for attribution checks. Never a submission or permission."""
         from .facebook_reading import read
-        return invoke(lambda: read(engine, account_id, instance, query=query, target=target, group=group))
+
+        return invoke(lambda: read(engine, account_id, instance, target=target, post_context=True))
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_post_metadata(account_id: str, target: str) -> dict:
+        """Read a single public Facebook post with yt-dlp. Research evidence only."""
+        from .reel_metadata import context
+
+        return invoke(lambda: context(engine, account_id, target, post=True))
+
+    @server.tool(annotations=remote_read)
+    def read_facebook_reel_metadata(account_id: str, target: str) -> dict:
+        """Read public Reel author, caption and time with field provenance. No login, media download, permission or receipt."""
+        from .reel_metadata import context
+
+        return invoke(context, engine, account_id, target)
+
+    @server.tool(annotations=remote_read)
+    def facebook_read(
+        account_id: str, instance: str, query: str = "", target: str = "", group: str = ""
+    ) -> dict:
+        """Observe a registered Facebook page, group, profile post or Reel."""
+        from .facebook_reading import read
+        from .facebook_visible import read_bound_post
+
+        def observe(url, pending):
+            return read(
+                engine, account_id, instance, query=query, target=url, group=group, pending=pending
+            )
+
+        return invoke(lambda: read_bound_post(target, observe))
 
     @server.tool(annotations=local)
     def prepare_desktop_executor(account_id: str) -> dict:
         """Prepare an executor extension for a registered desktop account; does not install or start it."""
-        from .desktop_executor import DesktopExecutor
         from pathlib import Path
+
+        from .desktop_executor import DesktopExecutor
 
         def prepare():
             executor = DesktopExecutor(engine)
@@ -1007,7 +1067,7 @@ def create_server(
     def create_promotion_experiment(name: str, project_id: str, campaign_id: str = "",
                                     product_kind: str = "app", growth_goal_id: str = "") -> dict:
         """Create a local experiment with product and campaign provenance."""
-        from .promotion_experiments import Experiments, ExperimentInput
+        from .promotion_experiments import ExperimentInput, Experiments
         return invoke(lambda: Experiments(engine).create(ExperimentInput(
             name=name, project_id=project_id, campaign_id=campaign_id, product_kind=product_kind,
             growth_goal_id=growth_goal_id)))
@@ -1015,7 +1075,7 @@ def create_server(
     @server.tool(annotations=local)
     def save_promotion_evidence(evidence: dict) -> dict:
         """Save versioned source, demand and value evidence against an existing item."""
-        from .promotion_experiments import Experiments, DemandEvidence
+        from .promotion_experiments import DemandEvidence, Experiments
         return invoke(lambda: Experiments(engine).evidence(DemandEvidence(**evidence)))
 
     @server.tool(annotations=read)

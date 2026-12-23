@@ -7,13 +7,139 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .backends.tabbit import cli
 from .backends.common import BackendError
+from .backends.tabbit import cli
+from .backends.tabbit_result import read_object
+from .facebook_skips import apply_group_observation
 from .meta_browser import MetaBrowser, identity_matches
+from .reader_scope import enrolled
 from .routing import route_for
 
-READ_LANE_WAIT_SECONDS = 20
+READ_LANE_WAIT_SECONDS = 45
 LOG = logging.getLogger(__name__)
+
+
+def valid_group_read_target(group):
+    """Allow only a group homepage or its read-only about/rules pages."""
+    group_url = urlparse(group)
+    return (
+        group_url.scheme == "https"
+        and group_url.netloc == "www.facebook.com"
+        and not group_url.query
+        and not group_url.fragment
+        and bool(re.fullmatch(r"/groups/[A-Za-z0-9._-]+(?:/(?:about|rules))?/?", group_url.path))
+    )
+
+
+def valid_public_reel_target(target):
+    """Allow an exact public Facebook Reel without navigation parameters."""
+    url = urlparse(target)
+    return (
+        url.scheme == "https"
+        and url.netloc == "www.facebook.com"
+        and not url.query
+        and not url.fragment
+        and bool(re.fullmatch(r"/reel/[0-9]+/?", url.path))
+    )
+
+
+def valid_public_post_target(target):
+    """Allow only an exact public profile-post URL, without parameters."""
+    url = urlparse(target)
+    match = re.fullmatch(
+        r"/([A-Za-z0-9._-]+)/(?:posts)/(pfbid[A-Za-z0-9]{15,200}|[0-9]+)/?", url.path
+    )
+    return (
+        url.scheme == "https"
+        and url.netloc == "www.facebook.com"
+        and not url.query
+        and not url.fragment
+        and bool(match)
+        and match.group(1).lower() not in {"groups", "reel", "share", "watch"}
+    )
+
+
+def matching_public_post_timestamp(observation, target):
+    """Require a visible post timestamp to agree with the requested URL.
+
+    Facebook can keep the requested address while presenting a different post.
+    Ignore comments and non-time links, including a misleading translate link.
+    Ambiguous or unavailable timestamp evidence remains unobservable.
+    """
+    times = set()
+    relative = re.compile(
+        r"^\s*\d+\s*(?:h|hr|hrs|hour|hours|小时|小時|m|min|mins|minute|minutes|分钟|分鐘|d|day|days|天|w|week|weeks|周|週)\s*$",
+        re.I,
+    )
+    for article in observation.get("articles", []):
+        if not isinstance(article, dict):
+            continue
+        for link in article.get("links", []):
+            if not isinstance(link, dict):
+                continue
+            href, text = link.get("href", ""), link.get("text", "")
+            if (
+                isinstance(href, str)
+                and isinstance(text, str)
+                and relative.fullmatch(text)
+                and valid_public_post_target(href)
+            ):
+                times.add(href.rstrip("/"))
+    return times == {target.rstrip("/")}
+
+
+def public_post_evidence(observation, target):
+    """Keep an exact post excerpt even when its localized time control is missing."""
+    if not valid_public_post_target(target) or observation.get("read_state") != "observed":
+        return observation
+    if matching_public_post_timestamp(observation, target):
+        return observation
+    wanted = target.rstrip("/")
+    exact, urls = [], set()
+    for article in observation.get("articles", []):
+        if not isinstance(article, dict):
+            continue
+        refs = {
+            x["href"].rstrip("/")
+            for x in article.get("links", [])
+            if isinstance(x, dict)
+            and isinstance(x.get("href"), str)
+            and valid_public_post_target(x["href"])
+        }
+        urls.update(refs)
+        if refs == {wanted} and str(article.get("text") or "").strip():
+            exact.append(article)
+    base = dict(
+        url=observation.get("url"),
+        coverage_complete=False,
+        external_interactions=0,
+        comment_state="unverified",
+        observed_at=observation.get("observed_at"),
+    )
+    if urls and urls != {wanted}:
+        return dict(base, read_state="unobservable", reason="FacebookPostAmbiguous")
+    original = observation.get("original") or {}
+    if original.get("url") == target and original.get("source") == "exact_original":
+        base["original"] = original
+        if original.get("body") and original.get("published"):
+            return observation
+        if not exact and (original.get("body") or original.get("description_hint")):
+            return dict(
+                base,
+                read_state="partial",
+                reason="FacebookTimestampUnavailable",
+                missing_fields=["timestamp", "comments"],
+            )
+    if not exact:
+        return dict(base, read_state="unobservable", reason="FacebookPostBindingNotReady")
+    return dict(
+        base,
+        read_state="partial",
+        articles=exact,
+        body_excerpt=exact[0]["text"][:2800],
+        reason="FacebookTimestampUnavailable",
+        missing_fields=["timestamp", "comments"],
+    )
 
 
 def tabbit_read_call(stage, arguments, instance, **kwargs):
@@ -25,14 +151,52 @@ def tabbit_read_call(stage, arguments, instance, **kwargs):
         code = error.safe_code if isinstance(error, BackendError) else type(error).__name__
         diagnostic = getattr(error, "browser_diagnostic", "")
         if diagnostic in {
-            "TabbitCliTimeout", "TabbitCliAccessDenied", "TabbitCliLaunchFailed",
-            "TabbitCliExited", "TabbitCliInvalidResponse", "TabbitCliRejected",
+            "TabbitCliTimeout",
+            "TabbitCliAccessDenied",
+            "TabbitCliLaunchFailed",
+            "TabbitCliExited",
+            "TabbitCliInvalidResponse",
+            "TabbitCliRejected",
         }:
             code = f"{code}/{diagnostic}"
         raise Conflict(f"FacebookRead{stage}: {code}") from None
 
 
-def read(engine, account_id, instance, query="", target="", group=""):
+# This function is evaluated only on the exact target Reel and can only
+# expand one unique visible caption control. It never types or submits.
+
+
+def _snippet(name):
+    return (Path(__file__).parent / "reader_js" / (name + ".js")).read_text(encoding="utf8") + "\n"
+
+
+def read(
+    engine, account_id, instance, query="", target="", group="", *, pending=None, post_context=False
+):
+    """Retry a missing read result once after releasing its browser resources."""
+    from .core import Conflict
+
+    for attempt in range(2):
+        try:
+            return _read_once(
+                engine,
+                account_id,
+                instance,
+                query=query,
+                target=target,
+                group=group,
+                pending=pending,
+                post_context=post_context,
+            )
+        except Conflict as error:
+            if attempt or str(error) != "FacebookReadResultUnavailable":
+                raise
+            LOG.warning("Facebook read result unavailable; retrying the read once")
+
+
+def _read_once(
+    engine, account_id, instance, query="", target="", group="", *, pending=None, post_context=False
+):
     from .core import Conflict
 
     if not re.fullmatch(r"[0-9A-F]{16}", instance or ""):
@@ -40,124 +204,166 @@ def read(engine, account_id, instance, query="", target="", group=""):
     if sum(bool(value) for value in (query, target, group)) != 1 or len(query) > 200:
         raise Conflict("FacebookReadTargetOrQueryRequired")
     if group:
-        group_url = urlparse(group)
-        if (group_url.scheme != "https" or group_url.netloc != "www.facebook.com"
-                or group_url.query or group_url.fragment
-                or not re.fullmatch(r"/groups/[A-Za-z0-9._-]+/?", group_url.path)):
+        if not valid_group_read_target(group):
             raise Conflict("FacebookInvalidGroupTarget")
+    group_post = False
     if target:
         url = urlparse(target)
-        if (url.scheme != "https" or url.netloc != "www.facebook.com" or url.fragment
-                or not re.fullmatch(r"/groups/[A-Za-z0-9._-]+/(?:posts|permalink)/[0-9]+/?", url.path)):
+        group_post = (
+            url.scheme == "https"
+            and url.netloc == "www.facebook.com"
+            and not url.fragment
+            and bool(
+                re.fullmatch(r"/groups/[A-Za-z0-9._-]+/(?:posts|permalink)/[0-9]+/?", url.path)
+            )
+        )
+        if (
+            not group_post
+            and not valid_public_reel_target(target)
+            and not valid_public_post_target(target)
+        ):
             raise Conflict("FacebookInvalidContextTarget")
     account = engine.account(account_id)
-    if account["platform"] != "facebook" or account["mode"] != "live":
+    if post_context and (
+        not valid_public_post_target(target)
+        or not enrolled(account_id)
+        or account.get("outbound_block")
+        or account.get("status") != "healthy"
+        or (account.get("cooldown_until") or 0) > engine.clock()
+    ):
+        raise Conflict("ReaderUnavailable")
+    if account["platform"] != "facebook" or account["mode"] != "live" or account.get("disabled"):
         raise Conflict("LiveFacebookAccountRequired")
     meta = MetaBrowser(engine)
     connection = meta.connection(account_id)
-    if connection["browser"] != "tabbit" or not identity_matches(connection, connection["observation"], engine.clock()):
+    if connection["browser"] != "tabbit" or not identity_matches(
+        connection, connection["observation"], engine.clock()
+    ):
         raise Conflict("FacebookIdentityRecheckRequired")
     task = "Facebook read " + uuid.uuid4().hex
     request_id = "read-" + uuid.uuid4().hex
-    payload = json.dumps({"query": query, "target": target, "group": group, "profile": connection["profile_url"],
-                          "identity": connection["identity"]}, ensure_ascii=False)
-    script = r'''
-const input = INPUT;
-let step = "profile_navigation";
-try {
-  await page.goto(input.profile, {waitUntil: "domcontentloaded", timeout: 30000});
-  step = "identity_check";
-  let verified = false;
-  for (let attempt = 0; attempt < 15 && !verified; attempt++) {
-    verified = await page.evaluate(({identity}) => {
-      const visible = n => n.getClientRects().length > 0 && getComputedStyle(n).visibility === "visible";
-      return [...document.querySelectorAll('[data-pagelet="ProfileActions"]')].some(group => {
-        const links = [...group.querySelectorAll('a[href]')].filter(visible).map(a => new URL(a.href));
-        return links.some(u => u.origin === location.origin && u.pathname === '/profile.php' && u.searchParams.get('id') === identity && u.searchParams.has('fb_profile_edit_entry_point')) && links.some(u => u.origin === location.origin && /^\/stories\/create\/?$/.test(u.pathname));
-      });
-    }, input);
-    if (!verified) await page.waitForTimeout(600);
-  }
-  if (!verified) return {read_state:"identity_unverified", observations:[], external_interactions:0};
-  const url = input.target || input.group || 'https://www.facebook.com/search/posts/?q=' + encodeURIComponent(input.query);
-  step = "target_navigation";
-  await page.goto(url, {waitUntil:"domcontentloaded", timeout:30000});
-  step = "extract_results";
-  await page.waitForTimeout(3500);
-  if (input.target) {
-    const more = page.getByRole('button', {name:/^(查看更多评论|查看之前的评论|View more comments|View previous comments)$/i});
-    for (let i = 0; i < 2; i++) {
-      if (!await more.count() || !await more.first().isVisible()) break;
-      await more.first().click({timeout:3000}).catch(() => {});
-      await page.waitForTimeout(1000);
-    }
-  }
-  const snapshots = [];
-  const rounds = input.group ? 5 : input.target ? 3 : 1;
-  for (let round = 0; round < rounds; round++) {
-  const data = await page.evaluate((target) => {
-    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(node => node.getClientRects().length);
-    const text = (target && dialogs.length ? dialogs[dialogs.length - 1].innerText : document.body?.innerText) || '';
-    const articles = [...document.querySelectorAll('[role="article"]')].filter(a => a.getClientRects().length).slice(0,25).map(a => ({
-      text: (a.innerText || '').slice(0,2800),
-      links: [...a.querySelectorAll('a[href]')].map(a => {
-        const u = new URL(a.href);
-        const group = u.pathname.match(/^\/groups\/([A-Za-z0-9._-]+)\/$/);
-        const post = u.searchParams.get('multi_permalinks');
-        return {text:(a.innerText || '').slice(0,120), href: group && /^\d+$/.test(post || '') ? u.origin + '/groups/' + group[1] + '/posts/' + post + '/' : u.origin + u.pathname};
-      }).filter(a => /^https:\/\/www\.facebook\.com\//.test(a.href)).slice(0,16)
-    }));
-    const controls = [...document.querySelectorAll('button,[role="button"],[role="menuitem"]')].filter(a => a.getClientRects().length).map(a => (a.innerText || a.getAttribute('aria-label') || '').trim()).filter(Boolean).slice(0,100);
-    return {url:location.href, title:document.title, body_excerpt:text.slice(0,4000), controls, articles};
-  }, input.target);
-  snapshots.push(data);
-  if (round + 1 < rounds) {
-    await page.mouse.wheel(0, 1800);
-    await page.waitForTimeout(1800);
-  }
-  }
-  const articles = [...new Map(snapshots.flatMap(s => s.articles).filter(a => a.text).map(a => [a.text, a])).values()];
-  const controls = [...new Set(snapshots.flatMap(s => s.controls))];
-  const context = [...new Set(snapshots.map(s => s.body_excerpt).filter(Boolean))];
-  return {...snapshots[0], context, controls, articles, read_state:"observed", observed_at:Date.now()/1000, coverage_complete:false, chronological_order_verified:false, pages_observed:rounds, external_interactions:0};
-} catch (error) {
-  return {read_state:"error", failure_step:step, reason:error?.name === "TimeoutError" ? "BrowserTimeout" : "BrowserReadFailed", external_interactions:0};
-} finally { await page.close().catch(() => {}); }
-'''.replace("INPUT", payload, 1)
+    payload = json.dumps(
+        {
+            "query": query,
+            "target": target,
+            "group": group,
+            "profile": connection["profile_url"],
+            "postContext": post_context,
+            "identity": connection["identity"],
+        },
+        ensure_ascii=False,
+    )
+    script = _snippet("capture")
+    # Expand fixed templates before inserting the user-supplied JSON exactly once.
+    for marker, replacement in {
+        "PUBLIC_ORIGINAL": _snippet("original"),
+        "REEL_EDITOR_STATUS": _snippet("editor"),
+        "REEL_CAPTION": _snippet("caption"),
+        "REEL_CONTROL": _snippet("control") if target and valid_public_reel_target(target) else "",
+        "REEL_DISCUSSION": _snippet("discussion"),
+        "POST_STORY": (Path(__file__).parent / "post_story.js").read_text(encoding="utf8")
+        if post_context
+        else "null",
+    }.items():
+        script = script.replace(marker, replacement)
+    script = script.replace("INPUT", payload, 1)
     settled = False
     with engine.lanes.acquire(
-        account_id, resource=route_for(account, {}).resource, read_wait_seconds=READ_LANE_WAIT_SECONDS,
+        account_id,
+        resource=route_for(account, {}).resource,
+        read_wait_seconds=READ_LANE_WAIT_SECONDS,
     ):
         current = meta.connection(account_id)
-        if (
-            any(current[key] != connection[key] for key in ("browser", "profile_url", "identity"))
-            or not identity_matches(current, current["observation"], engine.clock())
-        ):
+        identity_fields = ("browser", "profile_url", "identity")
+        if any(current[key] != connection[key] for key in identity_fields):
             raise Conflict("FacebookIdentityRecheckRequired")
         try:
+            started_at = engine.clock()
             result = tabbit_read_call(
-                "Launch", ["nodejs", "--task", task, "--request-id", request_id, "--timeout-ms", "75000"],
-                instance, code=script, timeout_seconds=85,
+                "Launch",
+                ["nodejs", "--task", task, "--request-id", request_id, "--timeout-ms", "75000"],
+                instance,
+                code=script,
+                timeout_seconds=85,
             )
+            initial_task = (result.get("task") or {}).get("taskId")
             if result.get("status") in {"queued", "running"}:
                 result = tabbit_read_call(
-                    "Receipt", ["receipt", "--task", task, "--request-id", request_id, "--wait-ms", "60000"],
-                    instance, timeout_seconds=65,
+                    "Receipt",
+                    ["receipt", "--task", task, "--request-id", request_id, "--wait-ms", "60000"],
+                    instance,
+                    timeout_seconds=65,
                 )
             settled = result.get("status") in {"succeeded", "failed", "interrupted"}
             if result.get("status") != "succeeded":
                 raise Conflict("FacebookReadFailedOrPending")
-            body = result.get("result", {})
-            value = body.get("value")
-            if value is None and body.get("type") == "inline":
-                value = body.get("value")
-            if value is None and body.get("type") == "file" and body.get("path"):
-                path = Path(body["path"])
-                if path.is_file() and path.stat().st_size <= 1_000_000:
-                    value = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(value, dict):
-                raise Conflict("FacebookReadResultUnavailable")
-            return value
+            try:
+                observation = read_object(result, request_id, initial_task=initial_task)
+            except BackendError as error:
+                if error.safe_code == "TabbitReadResultUnavailable":
+                    raise Conflict("FacebookReadResultUnavailable") from None
+                raise Conflict(f"FacebookReadReceipt: {error.safe_code}") from None
+            if target and (valid_public_reel_target(target) or valid_public_post_target(target)):
+                observed = urlparse(observation.get("url") or "")
+                requested = urlparse(target)
+                if (
+                    observed.scheme != "https"
+                    or observed.netloc != "www.facebook.com"
+                    or observed.path.rstrip("/") != requested.path.rstrip("/")
+                    or re.search(
+                        r"(?:^|&)(?:comment_id|reply_comment_id|story_fbid|fbid|multi_permalinks)=",
+                        observed.query,
+                    )
+                ):
+                    reason = (
+                        "FacebookExactReelNotReady"
+                        if valid_public_reel_target(target)
+                        else "FacebookExactPostNotReady"
+                    )
+                    return {
+                        "read_state": "unobservable",
+                        "reason": reason,
+                        "url": observation.get("url"),
+                        "external_interactions": 0,
+                        "coverage_complete": False,
+                    }
+            if observation.get("read_state") == "observed" and (
+                target
+                and (valid_public_post_target(target) or valid_public_reel_target(target))
+                or observation.get("identity_observed_at") is not None
+            ):
+                observed_at = observation.get("identity_observed_at")
+                proof = {key: connection[key] for key in identity_fields}
+                proof.update(
+                    identity_verified=True,
+                    observed_at=observed_at,
+                    evidence="The requested Tabbit read observed the registered owner profile controls.",
+                )
+                now = engine.clock()
+                if (
+                    type(observed_at) not in (float, int)
+                    or not identity_matches(connection, proof, now)
+                    or not started_at <= observed_at <= now
+                ):
+                    raise Conflict("FacebookIdentityRecheckRequired")
+                observation["account_id"] = account_id
+                with engine.store.connect(write=True) as db:
+                    meta.save_identity_observation(db, account_id, proof)
+                    if group or group_post:
+                        apply_group_observation(db, account_id, group or target, observation)
+            if target and (valid_public_post_target(target) or valid_public_reel_target(target)):
+                from .facebook_visible import focus
+
+                if post_context:
+                    return dict(observation, review_only=True, coverage_complete=False)
+                scoped = focus(target, observation, pending)
+                if scoped.get("interaction_skip") or (
+                    scoped.get("thread_binding") == "exact_permalink"
+                    and (scoped.get("original") or {}).get("body")
+                ):
+                    return scoped
+                return public_post_evidence(scoped, target)
+            return observation
         finally:
             if settled:
                 try:
