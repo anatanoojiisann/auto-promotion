@@ -10,15 +10,17 @@ Use a Python 3.12 virtual environment from this directory. The tests use tempora
 python -m pip install -r requirements.txt
 python -B operate.py test
 python -B tests/verify_delivery_recovery.py
+# With the full ../desktop-runtime/requirements.txt installed
+python -B tests/verify_review_setup.py
 ```
 
 The suite checks eight accounts with eight items each, late and early starts, both US daylight saving transitions, wakeups after a timing change, stale authorization, exclusive cutoffs and resource contention. The recovery drill uses separate child processes and interrupts them during preflight, an ambiguous submission, a completed submission and receipt verification. It requires one simulated submission per case, including after restart.
 
 ## Integration requirements
 
-The live adapter targets the managed desktop MCP contract. A checkout of the base server alone does not provide all required tools. The operator needs all of the following.
+Use the [desktop installation and review guide](../desktop-runtime/README.md) for a fresh workspace. The desktop overlay and launcher are separate from the base server. The operator requires the following local state.
 
-- An existing review ledger at `<data_root>/var/research/operations.sqlite3` with schema version 1, a selected plan, registered account roles and reviewed decisions. The public CLI has no discovery, account setup or live ledger initialization command.
+- An existing review ledger at `<data_root>/var/research/operations.sqlite3` with schema version 1, a selected plan, registered account roles and reviewed decisions. Use `review.py init` to create a new AuraX plan after local account enrollment. Only `review.py` handles intake and editorial decisions. Delivery commands never bootstrap an empty ledger.
 - A trusted local `<service_root>/scripts/local_release_launcher.py` supporting the `mcp` command. The service must expose release and route checks, account state, the daily board, discussion bindings, platform-specific native evidence and the draft lifecycle. Submission requires `prepare_task` and `start_task` with the expected frozen manifest hash. A service that only accepts an unbound task ID is incompatible.
 - A private JSON file **outside the checkout**. Set `AP_DESKTOP_DELIVERY_CONFIG` to its absolute path. Keep service credentials and browser data in the managed service. An example for one speaker follows.
 

@@ -25,7 +25,7 @@ def load_config(path):
         raise ValueError("Use an absolute path to the private configuration")
     data = json.loads(source.read_text("utf-8-sig"))
     roles = data["roles"]
-    if not roles or set(roles) - set(ROLES):
+    if not isinstance(roles, dict) or not roles or set(roles) - set(ROLES):
         raise ValueError("Unknown or missing roles")
     for name in ("data_root", "service_root"):
         if not Path(data[name]).is_absolute():

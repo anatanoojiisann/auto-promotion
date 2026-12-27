@@ -279,12 +279,32 @@ def spawn_worker(q, token, *, spawn=subprocess.Popen):
     return status(q)
 
 
+def registered_worker(pid):
+    """Windows venv launchers delegate to their own Python child. Verify the exact parent."""
+    if pid == os.getpid():
+        return True
+    if os.name != "nt" or sys.prefix == sys.base_prefix or pid != os.getppid():
+        return False
+    import psutil
+
+    try:
+        parent = psutil.Process(pid)
+        return (
+            Path(parent.exe()).samefile(sys.executable)
+            and parent.cmdline()[1:] == sys.orig_argv[1:]
+            and Path(psutil.Process().exe()).samefile(sys._base_executable)
+        )
+    except (psutil.Error, OSError, AttributeError):
+        return False
+
+
 async def monitor(q, token):
     with q.db:
         q.db.execute("BEGIN IMMEDIATE")
         run = load_run(q, token)
-        if run["pid"] != os.getpid() or run.get("connected"):
+        if not registered_worker(run["pid"]) or run.get("connected"):
             raise Stopped("No matching worker registration")
+        run["pid"] = os.getpid()
         run["connected"] = True
         save(q, run)
     try:
