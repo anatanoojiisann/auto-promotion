@@ -178,6 +178,11 @@ def context(engine, account_id, post_id, *, source_author=None, timeout_seconds=
                 context_complete=False,
                 context_target=post_id,
             )
+    if (
+        result.get("account_id", account_id) != account_id
+        or result.get("context_target", post_id) != post_id
+    ):
+        raise Conflict("XContextBindingMismatch")
     matches = [p for p in result.get("candidates", []) if p.get("id") == post_id]
     if (
         len(matches) == 1
@@ -205,6 +210,14 @@ def context(engine, account_id, post_id, *, source_author=None, timeout_seconds=
             )
         ):
             result["url"] = matches[0]["url"]
+        # The native reader can emit /i/web/status/ID for a handle-based request.
+        # Keep the original permalink only after both author and post ID matched above.
+        if (
+            source_author
+            and re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", source_author)
+            and result.get("url") == "https://x.com/i/web/status/" + post_id
+        ):
+            result["url"] = f"https://x.com/{source_author.lstrip('@')}/status/{post_id}"
         diag = result.get("context_layout_diagnostics") or {}
         rows = {row["id"]: row for row in result["candidates"]}
         ids = diag.get("visible_reply_ids", [])
@@ -229,11 +242,25 @@ def context(engine, account_id, post_id, *, source_author=None, timeout_seconds=
         if diag.get("brand_review_ids"):
             result["brand_review_required"] = True
     result.setdefault("read_state", "partial" if len(matches) == 1 else "unobservable")
+    # Identity of this local observation, never a platform receipt or a write grant.
+    observed_at = result.get("read_observed_at")
+    if (
+        len(matches) == 1
+        and result.get("read_state") in ("partial", "observed")
+        and result.get("read_observation_source")
+        in ("playwright_primary_response", "playwright_visible_dom")
+        and type(observed_at) in (int, float)
+        and 0 < observed_at < math.inf
+        and not result.get("external_interactions")
+        and not result.get("read_id")
+    ):
+        result["read_id"] = "x-read-" + digest([account_id, post_id, observed_at, result])
     return {
         **result,
+        "account_id": account_id,
         "context_target": post_id,
         "target_visible": len(matches) == 1,
         "context_complete": False,
         "quality_status": "context_review_required",
-        "external_interactions": 0,
+        "external_interactions": result.get("external_interactions", 0),
     }

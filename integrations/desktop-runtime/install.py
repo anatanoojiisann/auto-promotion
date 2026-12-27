@@ -11,7 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-VERSION = "desktop-r57-portable-v1"
+VERSION = "desktop-r57-portable-v2"
 
 
 def install(data, wheel=None):

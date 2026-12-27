@@ -103,7 +103,12 @@ def verify(data):
         body_excerpt="A clock in winter",
         context_layout_diagnostics=dict(reply_control="visible_enabled"),
         candidates=[
-            dict(id=number, text="A clock in winter", author_id="maker", source_event_at=stamp)
+            dict(
+                id=number,
+                text="A clock in winter",
+                author_id="maker",
+                source_event_at=datetime.fromisoformat(stamp).timestamp(),
+            )
         ],
     )
     decision = dict(
@@ -134,8 +139,16 @@ def verify(data):
     )
     run("decide", decision=decision, fail="native observation first")
     run("observe", root=root, observation=dict(observation, url=url + "7"), fail="exact native")
+    run("observe", root=root, observation=dict(observation, read_id=""), fail="exact native")
+    run(
+        "observe", root=root, observation=dict(observation, account_id="other"), fail="exact native"
+    )
+    run(
+        "observe", root=root, observation=dict(observation, context_target="2"), fail="exact native"
+    )
     run("observe", root=root, observation=observation)
     run("decide", decision=dict(decision, author="other"), fail="Author")
+    run("decide", decision=dict(decision, published_at=now.isoformat()), fail="publication time")
     run("decide", decision=dict(decision, checked_permissions=False), fail="Missing checks")
     if run("preview", decision=decision)["recorded"]:
         raise AssertionError("Unexpected write")

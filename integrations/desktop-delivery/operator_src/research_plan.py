@@ -132,6 +132,7 @@ def observe(q, data):
     request(r["platform"], via, url)
     if (
         raw.get("account_id") != via
+        or (r["platform"] == "x" and raw.get("context_target") != key(url).split("#", 1)[1])
         or raw.get("url") != url
         or not raw.get("read_id")
         or raw.get("error")
@@ -154,16 +155,19 @@ def observe(q, data):
             raise ValueError("Check native parent discussion")
     obs = assess_read(r["platform"], url, raw)
     original = obs["exact_original"]
+    # X returns Unix seconds. Preserve the native value and compare at ledger precision.
+    published = strategy.timestamp(original.get("published"))
     if (
         obs.get("evidence_issue")
         or not all(original.get(k) for k in ("body", "author", "published"))
-        or not epoch(original["published"])
+        or not published
+        or not 0 < published <= time.time()
     ):
         raise ValueError("Verify original body, author and publication time")
     q.db.execute(
         "UPDATE q SET state='manual', reason='editor_required', evidence=?, "
         "published=?, updated=unixepoch() WHERE root=?",
-        (dump(obs), epoch(original["published"]), r["root"]),
+        (dump(obs), int(published), r["root"]),
     )
     q.log(r["root"], "manual", "editor_required", raw["read_id"])
     return dict(root=r["root"], reviewed=False)
@@ -226,7 +230,7 @@ def execute(args):
                 raise ValueError("Record a native observation first")
             original = json.loads(row["evidence"])["exact_original"]
             if (
-                epoch(entry["published_at"]) != epoch(original["published"])
+                epoch(entry["published_at"]) != int(strategy.timestamp(original["published"]) or 0)
                 or entry["author"].lstrip("@").casefold()
                 != original["author"].lstrip("@").casefold()
             ):
