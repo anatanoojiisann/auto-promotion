@@ -1,5 +1,26 @@
 # 测试说明
 
+## AuraX 桌面验收
+
+先按[主分支接入](../README.md)创建独立 Python 3.12 虚拟环境，安装 `integrations/desktop-runtime/requirements.txt`。从仓库根目录用该环境的 Python 运行以下命令。验收只使用临时目录、模拟身份和模拟返回值。
+
+```sh
+python -B integrations/desktop-runtime/verify.py --all
+```
+
+要定位某个失败步骤，可在同一环境单独执行对应命令。
+
+| 验证范围 | 命令 |
+| --- | --- |
+| 源码校验、空库与模拟账号 MCP、X 读取结果导入 | `python -B integrations/desktop-runtime/verify.py` |
+| 交付状态机与模拟回执 | `python -B integrations/desktop-delivery/operate.py test` |
+| 审核计划、去重、拒绝错配的观察和工作进程身份 | `python -B integrations/desktop-delivery/tests/verify_review_setup.py` |
+| 中断恢复 | `python -B integrations/desktop-delivery/tests/verify_delivery_recovery.py` |
+
+这些检查独立于下方基础包测试。离线通过不验证社交平台、登录状态或真实外发。
+
+## 基础工作台与手机
+
 Windows现场只读采集、隔离故障入口和交接清单见
 [Windows 验证 TODO](windows-verification-todo.md)。`scripts/verify_windows.py` 的
 collect/observe仅用标准库，不import项目Store/Engine；Windows专用合成CI不能替代现场验收。
@@ -12,7 +33,7 @@ collect/observe仅用标准库，不import项目Store/Engine；Windows专用合�
 python -m pip install -e '.[dev,telegram,mcp,browser]'
 ruff check src tests
 ruff format --check src tests
-python -m unittest discover -s tests -v
+python scripts/verify_unit_tests.py
 python -m build
 ```
 

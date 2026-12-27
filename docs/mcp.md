@@ -1,4 +1,6 @@
-# 本机 MCP 安装
+# 基础工作台 MCP 安装
+
+> **AuraX 找帖与审核** 使用[桌面启动器和私有配置](../integrations/desktop-runtime/README.md)。先核对已有服务的版本与工具。本页说明基础工作台，避免把同名 MCP 重复注册或用基础版覆盖桌面版。
 
 本项目提供一个真正的 MCP 服务 `auto-promotion`，通过标准 stdio 协议连接
 Telegram、Reddit、Instagram、X、Discord 六个平台的内置后端。
