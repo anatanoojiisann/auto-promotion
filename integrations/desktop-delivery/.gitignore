@@ -1,0 +1,11 @@
+*.json
+*.jsonl
+*.log
+*.sqlite*
+*.db*
+*.env
+var/
+rounds/
+workflows/
+__pycache__/
+.venv/

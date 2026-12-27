@@ -1,0 +1,9 @@
+-r ../desktop-delivery/requirements.txt
+fastapi>=0.115,<1
+pydantic>=2.10,<3
+uvicorn>=0.34,<1
+httpx>=0.28,<1
+playwright>=1.55,<2
+pywin32>=306,<400; sys_platform == "win32"
+telethon>=1.42,<2
+python-socks[asyncio]>=2.7,<3

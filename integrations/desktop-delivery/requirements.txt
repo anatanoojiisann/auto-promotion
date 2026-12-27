@@ -1,0 +1,6 @@
+# Operator dependencies. Local SQLite workflow storage, no hosted service.
+dbos==2.31.1
+python-statemachine==3.2.2
+psutil>=6,<8
+mcp>=1.30,<2
+tzdata>=2025.1

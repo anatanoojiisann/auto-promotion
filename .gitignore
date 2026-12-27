@@ -1,4 +1,7 @@
 .venv/
+.venv-desktop/
+/desktop.json
+/integrations/**/desktop.json
 __pycache__/
 *.egg-info/
 *.py[cod]

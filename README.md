@@ -1,5 +1,7 @@
 # Auto Promotion
 
+**AuraX 桌面接入**　从[安装、离线验收和 AI 工作说明](integrations/desktop-runtime/README.md)开始。桌面服务和[审核及交付工具](integrations/desktop-delivery/README.md)配套使用，独立于下方的手机服务。
+
 ## 本地手机任务接入整合（2026-11-06）
 
 接收手机开发提交 `9a6523a`，与群控 `f9c1ad2` 配套；手机功能仍需显式开发配置。它沿用原业务任务、持久队列、账号许可、额度、去重与一次提交边界，不新增第二个发送器。包括整轮截止、原任务恢复、候选预检、Telegram 有界回执读取及旧协议只读核查。
