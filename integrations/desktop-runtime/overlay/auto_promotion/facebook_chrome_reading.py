@@ -16,6 +16,7 @@ from .facebook_reading import (
 )
 from .facebook_skips import apply_group_observation
 from .meta_browser import MetaBrowser, identity_matches
+from .r73_receipt_extension import VERSION as R73_VERSION
 from .routing import route_for
 
 CHROME_ACCOUNT = site.account("fb_secondary")
@@ -118,7 +119,7 @@ def supports_tabbit(engine, account_id, instance):
         len(rows) == 1
         and rows[0]["browser"] == "tabbit"
         and rows[0]["matches_release"]
-        and rows[0]["reported_version"] == BOUND_VERSION
+        and rows[0]["reported_version"] in (BOUND_VERSION, R73_VERSION)
     )
 
 
@@ -173,11 +174,13 @@ def read(
         )
     executor = available[0]
     versions = (
-        (BOUND_VERSION,) if tabbit else (PREVIOUS_CHROME_VERSION, CHROME_VERSION, REEL_VERSION)
+        (BOUND_VERSION, R73_VERSION)
+        if tabbit
+        else (PREVIOUS_CHROME_VERSION, CHROME_VERSION, REEL_VERSION, R73_VERSION)
     )
     if tabbit and (
         executor["browser"] != "tabbit"
-        or executor["reported_version"] != BOUND_VERSION
+        or executor["reported_version"] not in (BOUND_VERSION, R73_VERSION)
         or not executor["matches_release"]
     ):
         raise Conflict("FacebookTabbitExecutorUpgradeRequired")

@@ -82,6 +82,7 @@ RESULT_FIELDS = {
     "message_chat_id",
 }
 RESULT_FIELDS.update(FIELDS)
+RESULT_FIELDS.update({"r73_page_visible", "receipt_api_issue", "x_reply_parent_conflict"})
 RESULT_FIELDS.update(
     {
         "engagement_metrics",
@@ -491,11 +492,23 @@ def dispatch(request):
             else:
                 from .backends.browser import call
 
+                backend_payload = payload
+                if (
+                    platform == "x"
+                    and operation == "execute"
+                    and request.get("database")
+                    and (payload.get("payload") or {}).get("action") == "reply"
+                ):
+                    from .r73_receipts import task_scope
+
+                    with Store(request["database"], initialize=False).connect() as db:
+                        if task_scope(db, payload.get("task_id")):
+                            backend_payload = dict(payload, _aurax_r73=True)
                 result = call(
                     platform,
                     label,
                     operation,
-                    payload,
+                    backend_payload,
                     checkpoint,
                     authorize,
                     account_id=request.get("account_id"),

@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import desktop_site as site
-from .grok_session import CHANNELS, ENTRY, READERS, navigate
+from .grok_session import CHANNELS, ENTRY, READERS, navigate, stable_edge_entry
 
 CONV = re.compile(r"https://x\.com/i/grok\?conversation=[a-zA-Z0-9_-]{8,90}")
 URL = re.compile(r"https://x\.com/(?:[a-zA-Z0-9_]{1,15}|i/web)/status/[0-9]{12,25}")
@@ -172,6 +172,8 @@ def observe(b, payload):
     ):
         return answer("GrokEntryUnverified")
     if action == "new":
+        if b.settings.get("browser_channel") == "msedge" and not stable_edge_entry(b, box):
+            return answer("GrokEntryUnverified")
         if not box.evaluate(
             "e=>!(e.value||e.innerText||'').trim() && !e.closest('[data-testid^=tweetTextarea],article,[role=dialog]')"
         ):

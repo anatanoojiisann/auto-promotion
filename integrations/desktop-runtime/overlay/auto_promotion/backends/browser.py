@@ -2884,6 +2884,27 @@ class BrowserBackend:
         if self.response_failure:
             raise self.response_failure
         self.check_state()
+        if action == "reply" and payload.get("_aurax_r73") is True:
+            from ..r73_receipts import X_VISIBLE
+
+            visible = False
+            if not result.get("x_reply_parent_conflict"):
+                try:
+                    visible = (
+                        page.evaluate(
+                            X_VISIBLE,
+                            {
+                                "id": tweet_id,
+                                "identity": self.settings["identity"],
+                                "text": item["text"],
+                                "submitted": int(submission_at * 1000),
+                            },
+                        )
+                        is True
+                    )
+                except Exception:
+                    pass  # Never discard a submitted receipt on a page observation error.
+            return {**result, "reason": "R73XReceiptPending", "r73_page_visible": visible}
         return self.verify(
             {
                 **payload,
@@ -3019,6 +3040,9 @@ class BrowserBackend:
         pair = observed_pair(self.page, getattr(self, "_receipt_detail", ()), target, url)
         if pair is not None:
             return pair
+        # A denied detail read must not trigger a follow-up navigation.
+        if receipt.get("receipt_api_issue") == "HTTP403":
+            return False
         if not direct_reply_visible(self.page, target, url, reply_view=True):
             return False
         post_id = urlparse(url).path.rsplit("/", 1)[-1]
@@ -3088,18 +3112,23 @@ class BrowserBackend:
                 and not result.get("x_reply_parent_conflict")
             )
 
+            watch_receipt = item["action"] == "reply" and "r73_receipt" in result
+            receipt_api_issue = None
+
             def on_detail(response):
+                nonlocal receipt_api_issue
                 u = urlparse(response.url)
                 if (
                     u.scheme == "https"
                     and u.netloc in {"x.com", "www.x.com", "api.x.com"}
                     and u.path.rstrip("/").endswith("/TweetDetail")
-                    and response.status == 200
-                    and len(self._receipt_detail) < 6
                 ):
-                    self._receipt_detail.append(response)
+                    if watch_receipt and response.status == 403:
+                        receipt_api_issue = "HTTP403"
+                    elif capture and response.status == 200 and len(self._receipt_detail) < 6:
+                        self._receipt_detail.append(response)
 
-            if capture:
+            if capture or watch_receipt:
                 self.page.on("response", on_detail)
             try:
                 self.navigate_x(url)
@@ -3111,8 +3140,10 @@ class BrowserBackend:
                     target = x_reply_navigation_target(item["target"], item.get("source_author_id"))
                     settle_pair(self, self._receipt_detail, target, url)
             finally:
-                if capture:
+                if capture or watch_receipt:
                     self.page.remove_listener("response", on_detail)
+            if receipt_api_issue:
+                result = {**result, "receipt_api_issue": receipt_api_issue}
             self.step("receipt_validation")
             if item["action"] in {"like", "repost"}:
                 verified = (
@@ -3149,7 +3180,11 @@ class BrowserBackend:
                                 "reconciliation_source": "x_native_direct_reply_thread",
                             }
                         else:
-                            result = {**result, "reason": "XReceiptParentNotVerified"}
+                            result = {
+                                **result,
+                                "reason": "XReceiptParentNotVerified",
+                                "r73_page_visible": True,
+                            }
                     if verified:
                         published = visible_at
             else:
@@ -3207,7 +3242,11 @@ class BrowserBackend:
                             "reconciliation_source": "x_native_direct_reply_thread",
                         }
                     else:
-                        result = {**result, "reason": "XReceiptParentNotVerified"}
+                        result = {
+                            **result,
+                            "reason": "XReceiptParentNotVerified",
+                            "r73_page_visible": bool(visible_at),
+                        }
                 if verified and item["action"] == "reply":
                     published = reply_time
                 elif verified and timestamp.count() == 1:
@@ -3345,7 +3384,16 @@ def call(platform, label, operation, payload, checkpoint, authorize, *, account_
                 minimized = _minimize_sender_window(context, page)
             if platform == "x":
                 check_context_status(context)
-            if not official_window:
+            fresh_entry = (
+                safe_x_edge
+                and operation == "discover"
+                and payload.get("grok_action") in {"probe", "new"}
+            )
+            if fresh_entry:
+                if len(context.pages) >= X_STATE_PAGE_LIMIT:
+                    raise BackendError("XStateObservationUnavailable")
+                page = context.new_page()
+            elif not official_window:
                 page = context.pages[0] if context.pages else context.new_page()
             page.set_default_timeout(15000)
             result = BrowserBackend(platform, label, context, page, settings).run(

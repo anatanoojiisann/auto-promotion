@@ -829,9 +829,12 @@ if (item.action === "post") {
 }
 await expect(button).toBeVisible();
 await expect(button).toBeEnabled();
+const submitted = Date.now();
 const receiptPromise = page.waitForResponse(r => r.request().method() === "POST" && r.url().includes("/CreateTweet"), {timeout: 25000});
 await button.click();
 const response = await receiptPromise;
+if (typeof r73Snapshot === "function" && response.status() === 403)
+  return {status:"unknown", verified:false, reason:"XCreateTweetHTTP403", submission_started:true};
 if (response.status() === 429) return {status: "unknown", verified: false, rate_limited: true,
   retry_after_seconds: 3600, reason: "BrowserRateLimited", submission_started: true};
 const data = (await response.json())?.data?.create_tweet?.tweet_results?.result;
@@ -845,7 +848,13 @@ const media = (legacy.extended_entities || legacy.entities || {}).media || [];
 const targetVerified = item.action === "post" ? !!(legacy.created_at && "full_text" in legacy &&
   !parent && !legacy.quoted_status_id_str && !legacy.is_quote_status && media.length === item.media.length && media.every(m=>m.type === "photo"))
   : parent === new URL(item.target).pathname.split("/").pop();
-return {status: "unknown", verified: false, external_reference: `https://x.com/${expected}/status/${id}`,
+const details = {};
+if (typeof r73Snapshot === "function") {
+  if (!targetVerified && /^\d+$/.test(parent || "")) details.x_reply_parent_conflict = true;
+  else try { details.r73_page_visible = await page.evaluate(r73Snapshot, {identity:expected,id,text:item.text,submitted}); }
+    catch (_) { details.r73_page_visible = false; }
+}
+return {...details, status: "unknown", verified: false, external_reference: `https://x.com/${expected}/status/${id}`,
   target_verified: targetVerified, submission_started: true};
 """
 
@@ -970,7 +979,12 @@ def reply(settings, operation, payload, checkpoint, authorize):
                 raise BackendError("TabbitReplyUnavailable")
             authorize()
             progress("submit_click", True)
-            receipt = program("submit", SUBMIT_JS)
+            submit = SUBMIT_JS
+            if payload.get("_aurax_r73") is True and item["action"] == "reply":
+                from ..r73_receipts import X_VISIBLE
+
+                submit = "const r73Snapshot = " + X_VISIBLE + ";\n" + SUBMIT_JS
+            receipt = program("submit", submit)
             checkpoint(receipt)
         reference = receipt.get("external_reference", "")
         if not reference:
@@ -979,6 +993,12 @@ def reply(settings, operation, payload, checkpoint, authorize):
             r"https://x\.com/" + re.escape(expected) + r"/status/[0-9]+", reference
         ):
             raise BackendError("InvalidReceiptURL")
+        if (
+            operation == "execute"
+            and item["action"] == "reply"
+            and payload.get("_aurax_r73") is True
+        ):
+            return {**receipt, "reason": "R73XReceiptPending"}
         progress("receipt_lookup", True)
         result = program("verify", "const receipt = " + json.dumps(receipt) + ";\n" + VERIFY_JS)
         result["published_at"] = observed_timestamp(result.get("published_at"))

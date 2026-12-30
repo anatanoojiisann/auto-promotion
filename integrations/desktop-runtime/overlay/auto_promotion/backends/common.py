@@ -362,6 +362,11 @@ def verify_claim(request):
         if reason:
             raise BackendError(reason)
         policy = Engine._integrity(None, db, task, "discovery_join" if join else "outbound")
+        if policy.get("aurax_r73") is True:
+            from ..r73_schedule import blocker
+
+            if wait := blocker(db, task["id"], row["id"], time.time()):
+                raise BackendError(wait)
         now = time.time()
         if not epoch(policy["starts_at"]) <= now < epoch(policy["ends_at"]):
             raise BackendError("ExecutionWindowElapsed")

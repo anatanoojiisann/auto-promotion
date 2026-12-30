@@ -332,16 +332,23 @@ def finish(engine, binding, body):
                     if isinstance(value, str) and len(value) <= 50
                 ][:30],
             }
+            from . import r73_receipt_extension as r73_extension
             from .executor_version import BOUND_BUILDS, BOUND_VERSION
 
+            builds = (
+                r73_extension.BUILDS
+                if body.get("client_version") == r73_extension.VERSION
+                else BOUND_BUILDS
+            )
+
             if (
-                body.get("client_version") == BOUND_VERSION
+                body.get("client_version") in (BOUND_VERSION, r73_extension.VERSION)
                 and binding["account_id"] in BOUND_BUILDS
                 and binding["browser"] == "edge"
                 and result["read_state"] == "observed"
                 and body.get("content_build")
                 == body.get("worker_build")
-                == BOUND_BUILDS[binding["account_id"]]
+                == builds[binding["account_id"]]
             ):
                 links = native_owner_links(
                     body["observation"].get("own_links"),

@@ -43,6 +43,9 @@ async def probe(data, env, reader=None):
         await client.initialize()
         tools = {t.name: t.inputSchema for t in (await client.list_tools()).tools}
         required = set(checks) | {
+            "r73_retime",
+            "r73_mark_manual",
+            "r73_reconcile_once",
             "inspect_x_grok_entry",
             "x_grok_supplement",
             "inspect_x_reply_controls",
@@ -247,6 +250,28 @@ def main():
             AP_DESKTOP_DELIVERY_CONFIG=str(config), PYTHONUTF8="1", AUTO_PROMOTION_LIVE_WRITES="0"
         )
         asyncio.run(asyncio.wait_for(probe(data, env), 120))
+        if args.all:
+            source = data / "service" / "releases" / VERSION / "app/src"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    str(HERE / "tests"),
+                ],
+                env=dict(
+                    env,
+                    PYTHONPATH=os.pathsep.join([str(source), str(DELIVERY / "operator_src")]),
+                    AP_SERVICE_PROJECT_DIR=str(data / "service"),
+                ),
+                cwd=data,
+                check=True,
+            )
         reader, observation = check_reader(data)
         from datetime import datetime, timedelta, timezone
 

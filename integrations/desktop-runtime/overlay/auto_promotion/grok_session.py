@@ -1,6 +1,7 @@
 """Grok within registered X sessions. No social actions."""
 
 import re
+import time
 from urllib.parse import urlsplit
 
 from . import desktop_site as site
@@ -245,6 +246,51 @@ def run(engine, account_id, operation="probe", ticket=""):
     }
 
 
+def stable_edge_entry(browser, field):
+    """Inspect the new tab in place. No reload, focus, history or editor mutation."""
+    page, scan = browser.page, browser.read_scan
+    main = page.locator("main:visible")
+    stop = time.monotonic() + 2.25
+    clean = 0
+    browser.entry_state = "not_ready"
+    for _ in range(10):
+        scan.check()
+        browser.check_state()
+        if page.url != ENTRY or time.monotonic() >= stop:
+            return False
+        if main.count() != 1 or field.count() != 1:
+            browser.entry_state = "ambiguous"
+            return False
+        if main.locator('[data-testid^="tweetTextarea"]:visible').count():
+            browser.entry_state = "post_composer"
+            return False
+        # Only a category leaves the DOM. A nonempty editor always ends this attempt.
+        code = field.evaluate(
+            """e=>{
+            if (!e.isConnected) return 'detached';
+            if ((e.value || e.innerText || '').trim()) return 'nonempty';
+            if (e.closest('[data-testid^=tweetTextarea],article,[role=dialog],nav,aside,[aria-hidden=true],[inert]')) return 'excluded';
+            if (e.disabled || e.readOnly || e.closest('[aria-disabled=true],[aria-readonly=true]')) return 'disabled';
+            return e.isContentEditable || e.tagName === 'TEXTAREA' ? 'blank' : 'not_editable';
+        }""",
+            timeout=browser.read_timeout(500),
+        )
+        if code not in ("detached", "nonempty", "excluded", "disabled", "blank", "not_editable"):
+            code = "unknown"
+        browser.entry_state = code
+        if code not in ("blank", "disabled", "not_editable"):
+            return False
+        clean = clean + 1 if code == "blank" else 0
+        if clean >= 3:
+            scan.check()
+            browser.check_state()
+            return page.url == ENTRY and time.monotonic() < stop
+        if time.monotonic() + 0.25 >= stop:
+            return False
+        page.wait_for_timeout(browser.read_timeout(250))
+    return False
+
+
 def observe(browser, payload):
     from .backends.common import BackendError
 
@@ -277,6 +323,10 @@ def observe(browser, payload):
         or u.fragment
     ):
         return dict(candidates=[], reason="GrokFreshPageUnavailable")
+    if browser.settings.get("browser_channel") == "msedge" and not stable_edge_entry(
+        browser, field
+    ):
+        return dict(candidates=[], reason="GrokEntryUnverified")
     # Counts and semantic kinds only. Do not read any prior conversation or chat history.
     return dict(
         candidates=[],

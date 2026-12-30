@@ -77,17 +77,35 @@ def discussion_bindings(engine, requested):
         raise ValueError("InvalidDiscussionFilter")
     wanted = set(requested)
     found = set()
-    rows = engine.store.rows(
-        "SELECT json_extract(i.payload,'$.target') url FROM items i JOIN tasks t "
-        "ON t.id=i.task_id WHERE t.mode='live' AND (t.state<>'cancelled' OR i.attempt_id IS NOT NULL "
-        "OR EXISTS(SELECT 1 FROM audit a WHERE a.task_id=t.id AND a.kind='task.retired_stale')) "
-        "AND json_extract(i.payload,'$.action') IN ('comment','reply')"
-    )
-    for row in rows:
-        host, ident = root_key(row["url"] or "")
-        key = {"twitter.com": "x.com"}.get(host, host.removeprefix("m.")) + "#" + str(ident)
-        if key in wanted:
-            found.add(key)
+    if not wanted:
+        return {"bound": []}
+    # Keep both reads on one SQLite snapshot. The execution-stage partial index
+    # cannot answer a correlated retirement lookup for each cancelled item.
+    pending = {}
+    with engine.store.connect() as db:
+        db.execute("BEGIN")
+        rows = db.execute(
+            "SELECT json_extract(i.payload,'$.target') url, t.id task_id, "
+            "(t.state='cancelled' AND i.attempt_id IS NULL) check_retirement "
+            "FROM items i JOIN tasks t ON t.id=i.task_id WHERE t.mode='live' "
+            "AND json_extract(i.payload,'$.action') IN ('comment','reply')"
+        )
+        for row in rows:
+            host, ident = root_key(row["url"] or "")
+            key = {"twitter.com": "x.com"}.get(host, host.removeprefix("m.")) + "#" + str(ident)
+            if key not in wanted or key in found:
+                continue
+            if row["check_retirement"]:
+                pending.setdefault(row["task_id"], set()).add(key)
+            else:
+                found.add(key)
+                if len(found) == len(wanted):
+                    break
+        if any(keys - found for keys in pending.values()):
+            for row in db.execute("SELECT task_id FROM audit WHERE kind='task.retired_stale'"):
+                found.update(pending.pop(row["task_id"], ()))
+                if not pending or len(found) == len(wanted):
+                    break
     return {"bound": sorted(found)}
 
 

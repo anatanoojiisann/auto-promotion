@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     field_validator,
     model_serializer,
@@ -164,6 +165,16 @@ class Policy(Model):
     local_facebook_window_override_until: str | None = None
     local_x_window_override_until: str | None = None
     local_aurax_rolling: Literal[True] | None = None
+    aurax_r73: StrictBool | None = None
+    aurax_r73_root: str | None = Field(
+        default=None,
+        pattern=r"^(x\.com#[0-9]+|facebook\.com#[a-zA-Z0-9_-]+|instagram\.com#[a-zA-Z0-9_-]+)$",
+        max_length=180,
+    )
+    search_round_ticket: str | None = Field(
+        default=None,
+        pattern=r"^(grok-[0-9]{8}-[0-9]{2,9}|for-you-[0-9]{8}-[0-9a-f]{12}|muse-(facebook|instagram)-[0-9]{8}-[0-9a-f]{12})$",
+    )
     local_nscandy_rolling: Literal[True] | None = None
     account_hourly_limit: int | None = Field(default=None, ge=1, le=20)
     account_daily_limit: int | None = Field(default=None, ge=1, le=300)
@@ -206,6 +217,9 @@ class Policy(Model):
     @model_serializer(mode="wrap")
     def preserve_existing_policy(self, handler):
         value = handler(self)
+        if self.aurax_r73 is None:
+            for field in ("aurax_r73", "aurax_r73_root", "search_round_ticket"):
+                value.pop(field, None)
         if self.promotion_track is None:
             value.pop("promotion_track", None)
         if self.local_ig_window_override_until is None:
@@ -223,6 +237,28 @@ class Policy(Model):
     @model_validator(mode="after")
     def window(self):
         ZoneInfo(self.timezone)
+        if self.aurax_r73 is False or bool(self.aurax_r73) != bool(self.aurax_r73_root):
+            raise ValueError("IncompleteR73Binding")
+        if self.aurax_r73:
+            kind = self.aurax_r73_root.split(".")[0]
+            prefix = ("grok-", "for-you-") if kind == "x" else "muse-" + kind + "-"
+            if (
+                not (self.search_round_ticket or "").startswith(prefix)
+                or self.local_x_window_override_until
+                or self.local_ig_window_override_until
+                or self.local_facebook_window_override_until
+                or self.project_id != "aurax"
+                or self.daily_limit != 8
+                or self.execution_channel != "local"
+                or self.execution_method != "browser"
+                or self.pacing_scope != "account"
+                or self.interaction_interval_seconds != (1200, 4200)
+                or self.promotion_track != "high_relevance"
+                or self.dispatch_policy != "desktop_window_v1"
+            ):
+                raise ValueError("InvalidR73Scope")
+        elif self.search_round_ticket is not None:
+            raise ValueError("InvalidR73Scope")
         if self.local_aurax_rolling and self.local_nscandy_rolling:
             raise ValueError("MixedRollingProjects")
         if (self.local_aurax_rolling or self.local_nscandy_rolling) and (
@@ -337,6 +373,18 @@ class TaskInput(Model):
     name: str = Field(min_length=1, max_length=160)
     account_ids: list[str] = Field(min_length=1, max_length=200)
     policy: Policy
+
+    @model_validator(mode="after")
+    def r73_owner(self):
+        from . import desktop_site as site
+
+        if self.policy.aurax_r73 and len(self.account_ids) != 1:
+            raise ValueError("R73SingleOwnerRequired")
+        if (self.policy.search_round_ticket or "").startswith("for-you-") and self.account_ids[
+            0
+        ] not in {site.account("x_reader_a"), site.account("x_reader_b")}:
+            raise ValueError("R73SupplementReaderNotEnrolled")
+        return self
 
 
 class Media(Model):

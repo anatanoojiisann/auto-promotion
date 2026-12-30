@@ -245,6 +245,14 @@ def claim_blocker(db, account, payload, item_id, now):
             row, account, connection, now
         ):
             continue
+        if row["status"] == "unknown":
+            from .r73_receipts import released_history
+
+            current_task = db.execute("SELECT task_id FROM items WHERE id=?", (item_id,)).fetchone()
+            if current_task and released_history(
+                db, current_task[0], account["id"], row["id"], now
+            ):
+                continue
         previous_phone = (
             closed_phone_history(db, account, row["id"], now)
             if row["status"] == "unknown"
@@ -303,7 +311,13 @@ def desktop_not_before(db, item_id, now=None):
         from .models import epoch
 
         eligible = next_publish_at(max(at, row[0], epoch(policy["starts_at"])), policy)
-        return eligible if eligible < epoch(policy["ends_at"]) else None
+        if eligible >= epoch(policy["ends_at"]):
+            return None
+        if policy.get("aurax_r73") is True:
+            from .r73_schedule import not_before
+
+            return not_before(db, row[2], item_id, eligible)
+        return eligible
     return row[0]
 
 
@@ -676,6 +690,8 @@ class MetaBrowser:
                     }
                 )
                 continue
+            if "r73_receipt" in json.loads(receipt["item_result"]):
+                continue
             if (receipt["checked_at"] or 0) > now - 10800 or len(unresolved) >= 30:
                 continue
             row = {
@@ -980,6 +996,11 @@ class MetaBrowser:
         )
         with self.store.connect(write=True) as db:
             guarded_at = self.clock()
+            if policy and json.loads(policy["policy"]).get("aurax_r73") is True:
+                from .r73_schedule import blocker as r73_window_blocker
+
+                if wait := r73_window_blocker(db, claim["task_id"], item_id, guarded_at):
+                    raise Conflict(wait)
             current = db.execute(
                 "SELECT identity,profile_url,browser,observation FROM meta_browser_accounts WHERE account_id=?",
                 (account["id"],),
@@ -1019,7 +1040,9 @@ class MetaBrowser:
             )
         return {"allowed": True, "item_id": item_id, "submit_once": True}
 
-    def result(self, item_id, receipt, owner=None):
+    def result(
+        self, item_id, receipt, owner=None, *, _executor_checked=False, _executor_visible=None
+    ):
         """Persist an independently read receipt; an unknown outcome stays nonretryable."""
         from .core import Conflict
 
@@ -1046,6 +1069,32 @@ class MetaBrowser:
         result = {"status": "unknown", "verified": False, "reason": "MetaBrowserReceiptUnresolved"}
         moderation_observation = None
         previous_result = json.loads(item["result"])
+        if (
+            isinstance(_executor_visible, dict)
+            and item["status"] == "executing"
+            and row
+            and row["submission_started"]
+            and status == "unknown"
+        ):
+            # On-page observations are not independent reads. Preserve the link but
+            # keep the native receipt unknown until the normal proof path succeeds.
+            seen = _executor_visible
+            link = seen.get("external_reference")
+            if (
+                isinstance(link, str)
+                and 1 <= len(link) <= 1500
+                and fresh(seen, self.clock())
+                and seen["observed_at"] >= item["claimed_at"]
+                and seen.get("identity") == connection["identity"]
+                and seen.get("author_verified") is True
+                and seen.get("parent_verified") is True
+                and seen.get("observed_text") == payload["text"]
+                and seen.get("parent_target") == payload["target"]
+                and self.same_receipt_target(account, payload, link, seen)
+                and self.receipt_target(account, payload, link, seen)
+                and (not payload.get("media") or seen.get("photo_count") == 1)
+            ):
+                result.update(r73_page_visible=True, external_reference=link)
         independent_profile_read = "facebook_read_id" in receipt
         independent_instagram_read = "instagram_read_id" in receipt
         if independent_instagram_read:
@@ -1281,6 +1330,9 @@ class MetaBrowser:
                     )
             if result["status"] == "confirmed":
                 self.persist_receipt(db, item, result, receipt)
+            elif _executor_checked and item["status"] == "executing":
+                # Earlier enrolled clients already spent a check before reporting.
+                result["r73_initial_checked"] = True
             db.execute(
                 "INSERT INTO meta_browser_checks VALUES(?,?) ON CONFLICT(item_id) DO UPDATE SET checked_at=excluded.checked_at",
                 (item_id, self.clock()),
@@ -1466,6 +1518,21 @@ class MetaBrowser:
             ),
             encoding="utf-8",
         )
+        # Release only our own finished submission marker. The receipt file and
+        # database above keep the unresolved outcome and exact target reservation.
+        mirror = result
+        receipt = result.get("r73_receipt") or {}
+        if (
+            result.get("status") == "unknown"
+            and result.get("submission_started") is True
+            and receipt.get("state") in {"pending", "manual_required", "manual_verified"}
+            and receipt.get("attempt_id") == item["attempt_id"]
+            and not receipt.get("conflict")
+            and inflight.get("source") == "auto_promotion"
+            and inflight.get("item_id") == item["id"]
+            and inflight.get("task_id") == item["task_id"]
+        ):
+            mirror = dict(result, status="receipt_deferred")
         coordination.update(
             owner,
             {
@@ -1474,7 +1541,7 @@ class MetaBrowser:
                 "identity": connection["identity"],
                 "item_id": item["id"],
                 "task_id": item["task_id"],
-                **result,
+                **mirror,
             },
             next_at=self.engine.account(item["account_id"])["next_at"],
             receipt_path=receipt_path,

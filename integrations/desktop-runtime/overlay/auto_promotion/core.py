@@ -1224,6 +1224,11 @@ class Engine:
         if len(set(value.account_ids)) != len(value.account_ids):
             raise Conflict("任务账号不能重复")
         accounts = [self.account(a) for a in value.account_ids]
+        if value.policy.aurax_r73 and (
+            len(accounts) != 1
+            or accounts[0]["platform"] != value.policy.aurax_r73_root.split(".")[0]
+        ):
+            raise Conflict("R73AccountPlatformMismatch")
         if value.policy.project_id == "nscandy":
             if any(
                 a["platform"] not in ("facebook", "instagram", "x")
@@ -2619,6 +2624,8 @@ class Engine:
         from .aurax_rolling import default_for, rolling_policy
 
         rolling = apply_aurax_default and not content_claim and default_for(task, values)
+        if task["policy"].get("aurax_r73") and (not rolling or len(values) != 1):
+            raise Conflict("R73SingleReviewedItemRequired")
         if rolling:
             task["policy"] = rolling_policy(task["policy"], self.clock())
             values = [
@@ -3182,6 +3189,11 @@ class Engine:
             ).fetchone()
             account = dict(account)
             account["automatic_actions"] = automatic_actions(account)
+            if policy.get("aurax_r73") is True:
+                from .r73_receipts import duplicate, scoped
+
+                if not scoped(policy) or duplicate(db, task, payload, account["platform"], item_id):
+                    return self._skip(item_id, "interaction_history_unresolved_or_published", db)
             if account["platform"] in {"facebook", "instagram", "tiktok"}:
                 from .meta_browser import claim_blocker
 
@@ -3249,6 +3261,11 @@ class Engine:
                     return self._skip(item_id, "backend_not_commissioned", db)
                 if not backend_gate or backend_gate.get("allowed") is not True:
                     return self._skip(item_id, "backend_gate_blocked", db)
+            if policy.get("aurax_r73") is True:
+                from .r73_schedule import blocker as r73_window_blocker
+
+                if wait := r73_window_blocker(db, task["id"], item_id, self.clock()):
+                    return self._skip(item_id, wait, db)
             # Native schedules are submitted ahead of delivery; other actions are claimed when due.
             native = payload["action"] in {"schedule_message", "schedule_file"}
             if now < epoch(policy["starts_at"]) or (not native and row["due_at"] > now):
@@ -3485,6 +3502,10 @@ class Engine:
                             "SELECT * FROM tasks WHERE id=?", (row["task_id"],)
                         ).fetchone()
                         reason = telegram_blocker(db, task, payload, now)
+                        if not reason and policy.get("aurax_r73") is True:
+                            from .r73_schedule import blocker as r73_window_blocker
+
+                            reason = r73_window_blocker(db, row["task_id"], row["id"], now)
             if reason:
                 self._skip(row["id"], reason)
             else:
@@ -3805,6 +3826,10 @@ class Engine:
             if not reference and row["external_reference"]:
                 reference = row["external_reference"]
                 safe["external_reference"] = reference
+            from .r73_receipts import delivery_state, task_scope
+
+            if task_scope(db, row["task_id"]):
+                delivery_state(row, safe, result, previous)
             db.execute(
                 "UPDATE items SET status=?,external_reference=?,result=? WHERE id=?",
                 (status, reference, canonical(safe), claim["item_id"]),
@@ -3882,6 +3907,7 @@ class Engine:
         phone_receipt_lookup=False,
         resume_phone_receipt=False,
         x_public_reader_id=None,
+        _r73=False,
     ):
         row = self.store.one("SELECT * FROM items WHERE id=?", (item_id,))
         if not row:
@@ -3896,6 +3922,10 @@ class Engine:
                 return service.read_confirmed_comment_id(row)
         if row["status"] not in {"unknown", "scheduled"}:
             raise Conflict("只有未知结果或平台排期需要核对")
+        if not _r73 and "r73_receipt" in json.loads(row["result"]):
+            from .r73_receipts import reconcile_once
+
+            return reconcile_once(self, item_id)
         payload = {
             "item_id": item_id,
             "task_id": row["task_id"],
@@ -3965,6 +3995,18 @@ class Engine:
                     result = {k: v for k, v in result.items() if k != "reason"}
                     result.update(public_proof)
         if not result.get("verified"):
+            if _r73 and account["platform"] == "x":
+                for key in (
+                    "receipt_api_issue",
+                    "r73_page_visible",
+                    "x_reply_parent_conflict",
+                    "risk_warning",
+                    "rate_limited",
+                    "account_block_reason",
+                    "identity_mismatch",
+                ):
+                    if result.get(key):
+                        reads[key] = result[key]
             if account["platform"] == "tiktok":
                 progress = {
                     k: result[k]

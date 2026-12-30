@@ -775,6 +775,26 @@ def create_server(
     def get_task(task_id: str) -> dict:
         """Read policy, exact outbound manifest, historical approvals, candidates and task results."""
         result = invoke(engine.task, task_id)
+        items = result.get("items", [])
+        if (
+            len(items) == 1
+            and items[0].get("status") == "unknown"
+            and result.get("state") in ("paused", "completed")
+            and result.get("mode") == "live"
+            and result.get("manifest_hash")
+            and not result["policy"].get("aurax_r73")
+            and result["policy"].get("project_id") == "aurax"
+            and result["policy"].get("execution_channel") == "local"
+            and result["policy"].get("execution_method") == "browser"
+            and len(result.get("account_snapshot", [])) == 1
+        ):
+            from .r73_receipts import history_check
+
+            with engine.store.connect() as db:
+                detail = history_check(db, items[0]["id"], engine.clock())
+            result["r73_history_check"] = detail
+            result["r73_history_only"] = detail.get("state") == "history_only"
+
         if (
             len(result.get("account_ids", [])) == 1
             and any(
@@ -1435,7 +1455,7 @@ def create_server(
         return invoke(snapshot)
 
     @server.tool(annotations=local)
-    def prepare_desktop_executor(account_id: str) -> dict:
+    def prepare_desktop_executor(account_id: str, r73: bool = False) -> dict:
         """Prepare an executor extension for a registered desktop account; does not install or start it."""
         from pathlib import Path
 
@@ -1449,7 +1469,7 @@ def create_server(
             ):
                 raise Conflict("DesktopExecutorAlreadyEnrolled")
             directory = Path(engine.store.path).parent / "desktop-executor-extensions" / account_id
-            return executor.enroll(account_id, directory)
+            return executor.enroll(account_id, directory, r73=r73)
 
         return invoke(prepare)
 
@@ -1643,6 +1663,31 @@ def create_server(
     def verify_telegram_membership(candidate_id: str) -> dict:
         """Read-only check of an attempted Telegram join or existing member's current permissions."""
         return invoke(engine.reconcile_join, candidate_id)
+
+    @server.tool(annotations=local)
+    def r73_retime(
+        task_ids: list[str], starts_at: str, ends_at: str, apply_digest: str | None = None
+    ) -> dict:
+        """Preview times for exact active R73 jobs. Apply only the explicitly authorized unchanged preview."""
+        from .r73_schedule import retime
+
+        return invoke(
+            lambda: retime(engine, task_ids, starts_at, ends_at, apply_digest=apply_digest)
+        )
+
+    @server.tool(annotations=remote_read)
+    async def r73_reconcile_once(item_id: str) -> dict:
+        """Use one idle-window read for a submitted R73 original. Never resend."""
+        from .r73_receipts import reconcile_once
+
+        return await asyncio.to_thread(invoke, reconcile_once, engine, item_id)
+
+    @server.tool(annotations=local)
+    def r73_mark_manual(item_id: str, attempt_id: str, evidence: str) -> dict:
+        """Record explicit human confirmation of the original R73 reply. Never set platform verification."""
+        from .r73_receipts import mark_manual
+
+        return invoke(mark_manual, engine, item_id, attempt_id, evidence)
 
     @server.tool(annotations=local)
     def pause_task(task_id: str, reason: TaskStateReason | None = None) -> dict:

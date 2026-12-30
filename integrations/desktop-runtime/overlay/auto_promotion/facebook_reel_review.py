@@ -371,6 +371,7 @@ def review(
 ):
     from .desktop_executor import DesktopExecutor
     from .executor_version import BOUND_BUILDS, BOUND_VERSION, REEL_VERSION
+    from .r73_receipt_extension import VERSION as R73_VERSION
 
     require(not comment_id or ID.fullmatch(comment_id), "InvalidComment")
     item = engine.store.one("SELECT account_id FROM items WHERE id=?", (item_id,))
@@ -388,7 +389,7 @@ def review(
         len(executors) == 1
         and executors[0]["matches_release"]
         and (
-            executors[0]["reported_version"] == REEL_VERSION
+            executors[0]["reported_version"] in (REEL_VERSION, R73_VERSION)
             or (aid in BOUND_BUILDS and executors[0]["reported_version"] == BOUND_VERSION)
         ),
         "ExecutorReloadRequired",

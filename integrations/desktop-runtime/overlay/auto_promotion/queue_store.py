@@ -563,8 +563,15 @@ class JobQueue:
             if pool == "x.tabbit":
                 self._refresh_x_tabbit_resources(db, now)
             rows = db.execute(sql, params)
+            from .r73_schedule import blocker as r73_window_blocker
+
             for row in rows:
                 from .task_channels import handoff_blocks
+
+                if row["kind"] == "send" and r73_window_blocker(
+                    db, row["task_id"], row["reference_id"], now
+                ):
+                    continue
 
                 if primary:
                     from .channel_decisions import saved

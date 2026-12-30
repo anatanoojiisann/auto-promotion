@@ -11,6 +11,7 @@ from pathlib import Path
 from . import desktop_site as site
 from . import facebook_chrome_reading as chrome_read
 from . import facebook_reel_review as reels
+from . import r73_receipt_extension as r73_extension
 from .core import Conflict
 from .executor_version import (
     BOUND_BUILDS,
@@ -43,6 +44,8 @@ BUILD_KEY = "desktop.build:"
 
 def bundle(account, version):
     """An open Facebook tab can finish on the prior pinned bundle during handoff."""
+    if account in r73_extension.BUILDS and version == r73_extension.VERSION:
+        return version, r73_extension.BUILDS[account]
     if account in BOUND_BUILDS and version == BOUND_VERSION:
         return BOUND_VERSION, BOUND_BUILDS[account]
     if account in REEL_BUILDS and version == REEL_VERSION:
@@ -87,7 +90,7 @@ class DesktopExecutor:
         self.engine, self.store = engine, engine.store
         self.directory = Path(self.store.path).parent / "desktop-executor-bindings"
 
-    def enroll(self, account_id, output):
+    def enroll(self, account_id, output, *, r73=False):
         browser = MetaBrowser(self.engine)
         connection = browser.connection(account_id)
         from .desktop_identity import supported
@@ -118,8 +121,12 @@ class DesktopExecutor:
             )
         elif account_id in REEL_BUILDS:
             assets = assets.parent / ("reel-" + reels.BROWSERS[account_id])
-        for source in assets.iterdir():
-            shutil.copyfile(source, folder / source.name)
+        if r73:
+            for name, data in r73_extension.assets(account_id).items():
+                (folder / name).write_text(data, encoding="utf-8", newline="\n")
+        else:
+            for source in assets.iterdir():
+                shutil.copyfile(source, folder / source.name)
         token = secrets.token_urlsafe(32)
         executor = "desktop-" + secrets.token_hex(12)
         settings = {
@@ -135,7 +142,8 @@ class DesktopExecutor:
             settings["boundTabbitAccountId"] = account_id
         (folder / "config.json").write_text(canonical(settings), encoding="utf-8")
         manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        manifest["version"] = ACCOUNT_EXTENSION_VERSIONS.get(account_id, manifest["version"])
+        if not r73:
+            manifest["version"] = ACCOUNT_EXTENSION_VERSIONS.get(account_id, manifest["version"])
         host = (
             "https://www.instagram.com/*"
             if account["platform"] == "instagram"
@@ -250,8 +258,9 @@ class DesktopExecutor:
         browser = MetaBrowser(self.engine)
         operation = body.get("operation", "poll")
         expected_version, expected_digest = bundle(account, version)
-        bound = account in BOUND_BUILDS and version == BOUND_VERSION
-        reel_client = account in REEL_BUILDS and (version == REEL_VERSION or bound)
+        r73_client = account in r73_extension.BUILDS and version == r73_extension.VERSION
+        bound = account in BOUND_BUILDS and (version == BOUND_VERSION or r73_client)
+        reel_client = account in REEL_BUILDS and (version == REEL_VERSION or bound or r73_client)
         fb_reader = chrome_read.is_bound(binding) or (bound and chrome_read.tabbit_bound(binding))
         if account in ACCOUNT_EXTENSION_VERSIONS and operation in {
             "poll",
@@ -299,7 +308,7 @@ class DesktopExecutor:
                 read_job = reserve(self.engine, binding)
                 if read_job:
                     return {"job": None, "read_job": read_job}
-            return self.reserve(browser, binding)
+            return self.reserve(browser, binding, r73_client=r73_client)
         if operation in ("read_result", "read_error") and fb_reader:
             if version != expected_version:
                 raise Conflict("DesktopExecutorUpgradeRequired")
@@ -393,8 +402,37 @@ class DesktopExecutor:
                     if trusted
                     else {"status": "unknown"}
                 )
-            result = browser.result(item_id, receipt, body.get("owner"))
-            if result.get("status") == "unknown" and chrome_read.is_bound(binding):
+            from .r73_receipts import task_scope
+
+            with self.store.connect() as db:
+                r73 = task_scope(db, item["task_id"])
+            if r73:
+                deferred = (
+                    r73_client
+                    and receipt.get("status") == "unknown"
+                    and receipt.get("r73_deferred") is True
+                    and build_state(body, expected_digest)["worker_ok"]
+                )
+                snapshot = (
+                    receipt.get("r73_visible")
+                    if (deferred and build_state(body, expected_digest)["content_ok"])
+                    else None
+                )
+                result = browser.result(
+                    item_id,
+                    receipt,
+                    body.get("owner"),
+                    _executor_checked=not deferred,
+                    _executor_visible=snapshot,
+                )
+                if result.get("status") == "unknown" and result.get("r73_receipt"):
+                    # Acknowledge durable handoff without reviving the old auto-reader.
+                    return dict(
+                        result, status=result["r73_receipt"]["state"], native_status="unknown"
+                    )
+            else:
+                result = browser.result(item_id, receipt, body.get("owner"))
+            if not r73 and result.get("status") == "unknown" and chrome_read.is_bound(binding):
                 from .rolling_receipt import enqueue
 
                 try:
@@ -486,7 +524,7 @@ class DesktopExecutor:
             return browser.guard(item_id, body.get("owner"))
         raise ValueError("UnknownExecutorOperation")
 
-    def reserve(self, browser, binding):
+    def reserve(self, browser, binding, *, r73_client=False):
         now = self.engine.clock()
         account, executor = binding["account_id"], binding["executor_id"]
         jobs = browser.pending()["jobs"]
@@ -510,7 +548,13 @@ class DesktopExecutor:
             return {"job": None, "next_check_seconds": 30}
         with self.store.connect(write=True) as db:
             # Reservation only navigates the browser. The normal begin boundary owns the send lease.
+            from .r73_receipts import task_scope
+
             for job in pending:
+                if task_scope(db, job["task_id"]):
+                    if not r73_client:
+                        continue
+                    job = dict(job, r73_defer_receipt=True)
                 now = self.engine.clock()
                 earliest = desktop_not_before(db, job["item_id"], now)
                 if earliest is None or earliest > now or now >= job["expires_at"]:
